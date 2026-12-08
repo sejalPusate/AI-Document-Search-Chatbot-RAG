@@ -1,8 +1,8 @@
 """Application configuration from environment variables."""
 
-import os
 from pathlib import Path
 
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings
 
 
@@ -17,9 +17,15 @@ class Settings(BaseSettings):
     hf_token: str = ""
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     llm_model: str = "mistralai/Mistral-7B-Instruct-v0.2"
-    chunk_size: int = 500
-    chunk_overlap: int = 100
+    chunk_size: int = Field(default=200, gt=0)
+    chunk_overlap: int = Field(default=50, ge=0)
     top_k: int = 3
+
+    @model_validator(mode="after")
+    def validate_chunk_window(self) -> "Settings":
+        if self.chunk_overlap >= self.chunk_size:
+            raise ValueError("chunk_overlap must be smaller than chunk_size.")
+        return self
 
     model_config = {"env_file": _env_path(), "env_file_encoding": "utf-8", "extra": "ignore"}
 

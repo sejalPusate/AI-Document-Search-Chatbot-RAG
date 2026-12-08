@@ -38,11 +38,13 @@ API smoke checks appropriate to the change. For behavior fixes, add focused test
 covering the failure and boundary cases. Prefer isolated tests with fake embedding
 and provider clients; do not require network calls, real credentials or model
 downloads for ordinary tests. Declare test-only dependencies separately when a
-suite is introduced; no application test suite currently exists.
+suite is introduced; current tests are in `backend/tests/` with development
+dependencies in `backend/requirements-dev.txt`.
 
-The default chunker has a known nontermination defect. Do not run unbounded real
-uploads to validate unrelated work. Future chunker fixes must test termination,
-empty input, exact boundaries, zero overlap and invalid configurations. Future
+The original chunker nontermination defect is covered by regression tests.
+Changes to chunking must continue to test termination,
+empty input, exact boundaries, zero overlap, invalid configurations, special-token
+budgets and PDF page metadata. Future
 retrieval changes should verify ranking and source mapping with controlled data.
 Report commands, observed outcomes and what was not tested. Never imply that a
 health check proves complete RAG functionality. Do not claim generated answers
