@@ -8,7 +8,7 @@ source citations.
 ## Current implementation status
 
 This repository contains an early backend prototype, not a completed enterprise
-product. Step 2 adds page-aware parsing and bounded, embedding-compatible chunking.
+product. Steps 2 and 3 add page-aware preparation and validated semantic retrieval.
 The vector database and LLM integration remain unchanged.
 
 - Active application: `backend/app/main.py` (`app.main:app`).
@@ -36,13 +36,14 @@ rejected against the embedding model's effective sequence limit. Empty, corrupte
 unsupported and textless/scanned documents produce clear errors; no OCR is added.
 Metadata is retained in memory alongside FAISS vectors; `/ask` still returns text
 sources for API compatibility. Offline tests cover preparation and API integration
-with fake tokenizer/embeddings/LLM; real-model testing is opt-in, and full hosted
-RAG has not been validated.
+with fake tokenizer/embeddings/LLM. Opt-in real MiniLM/FAISS tests also verify
+retrieval on five synthetic policy sections; full hosted RAG remains unvalidated.
 
 The hardcoded Hugging Face inference endpoint/model combination has not been
 validated live. Generation failures can be returned as answer strings with HTTP
-200. There is no upload-size limit, transactional index replacement, concurrency
-protection, OCR or retrieval-quality evaluation. `/health` checks API liveness,
+200. Index replacement is now atomic and preserves the old document on failure;
+readers use coherent snapshots. There is no upload-size limit, OCR or broad
+retrieval-quality evaluation beyond the small synthetic fixture. `/health` checks API liveness,
 not model or provider readiness. See `backend/README.md` for Pytest commands.
 
 A realistic credential was removed from the example configuration. If valid,
