@@ -1,0 +1,59 @@
+"""Real FastAPI, parser and FAISS; fake tokenizer/embeddings and LLM."""
+
+from types import SimpleNamespace
+import importlib
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from app.api import routes
+from app.main import app
+from app.core import llm
+from app.core.vector_store import VectorStore
+from test_parser import pdf_bytes
+
+
+@pytest.fixture
+def client(monkeypatch, tokenizer):
+    module = importlib.import_module("app.core.vector_store")
+    store = VectorStore()
+    monkeypatch.setattr(routes, "vector_store", store)
+    monkeypatch.setattr(routes, "_get_model", lambda: SimpleNamespace(tokenizer=tokenizer, max_seq_length=256))
+    monkeypatch.setattr(module, "get_embeddings", lambda texts: np.array([[1., i + 1.] for i in range(len(texts))]))
+    monkeypatch.setattr(module, "get_embedding", lambda text: np.array([1., 1.]))
+    monkeypatch.setattr(llm, "generate_answer", lambda question, context: "mock answer: " + context)
+    with TestClient(app) as client:
+        yield client, store
+
+
+@pytest.mark.parametrize("filename,data,pages", [
+    ("policy.pdf", pdf_bytes(["First page", "Second page"]), [1, 2]),
+    ("notes.txt", b"Some policy text", [None]),
+])
+def test_upload_search_and_ask_contract(client, filename, data, pages):
+    http, store = client
+    response = http.post("/upload", files={"file": (filename, data)})
+    assert response.status_code == 200, response.text
+    chunks = store.search("policy")
+    assert sorted(c.chunk_index for c in chunks) == list(range(len(pages)))
+    assert {c.page_number for c in chunks} == set(pages)
+    assert all(c.filename == filename and c.token_count > 0 for c in chunks)
+    response = http.post("/ask", json={"question": "policy?"})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["sources"] == [c.content for c in chunks]
+    assert body["answer"].startswith("mock answer:")
+
+
+@pytest.mark.parametrize("filename,data,message", [
+    ("empty.txt", b"", "empty"), ("broken.pdf", b"invalid", "corrupted"),
+    ("unsupported.csv", b"text", "Only PDF and TXT"),
+    ("blank.pdf", pdf_bytes([""]), "no extractable text"),
+])
+def test_upload_errors_are_400(client, filename, data, message):
+    http, store = client
+    response = http.post("/upload", files={"file": (filename, data)})
+    assert response.status_code == 400
+    assert message in response.json()["detail"]
+    assert store.is_empty()

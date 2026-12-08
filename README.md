@@ -8,8 +8,8 @@ source citations.
 ## Current implementation status
 
 This repository contains an early backend prototype, not a completed enterprise
-product. This foundations update preserves application behavior; it does not add
-features or change the vector database.
+product. Step 2 adds page-aware parsing and bounded, embedding-compatible chunking.
+The vector database and LLM integration remain unchanged.
 
 - Active application: `backend/app/main.py` (`app.main:app`).
 - Stack: Python, FastAPI, Uvicorn, Pydantic Settings, PyMuPDF, Sentence
@@ -28,17 +28,22 @@ features or change the vector database.
 
 ### Known blockers and limitations
 
-The current chunker repeats the final overlap indefinitely with its default
-positive overlap. Normal nonempty uploads cannot complete indexing. Do not use
-real document uploads as a smoke test until that defect is fixed in a separately
-scoped change. The 500-token chunks also exceed the embedding model's documented
-256-word-piece default input limit and require review.
+The original final-chunk infinite loop is fixed. PDF pages are prepared
+independently, with original filenames and 1-based page numbers. TXT uses null
+page numbers. Chunk defaults are 200 content tokens and 50 overlap tokens, with
+special tokens included in each stored token_count. Oversized configurations are
+rejected against the embedding model's effective sequence limit. Empty, corrupted,
+unsupported and textless/scanned documents produce clear errors; no OCR is added.
+Metadata is retained in memory alongside FAISS vectors; `/ask` still returns text
+sources for API compatibility. Offline tests cover preparation and API integration
+with fake tokenizer/embeddings/LLM; real-model testing is opt-in, and full hosted
+RAG has not been validated.
 
 The hardcoded Hugging Face inference endpoint/model combination has not been
 validated live. Generation failures can be returned as answer strings with HTTP
 200. There is no upload-size limit, transactional index replacement, concurrency
 protection, OCR or retrieval-quality evaluation. `/health` checks API liveness,
-not model or provider readiness. No application test suite is currently included.
+not model or provider readiness. See `backend/README.md` for Pytest commands.
 
 A realistic credential was removed from the example configuration. If valid,
 revoke it in the provider account and create a replacement. Historical Git objects
@@ -53,8 +58,11 @@ backend/
     config.py          Environment-backed settings
     api/routes.py      Upload and question orchestration
     models/schemas.py  Request and response contracts
+    models/documents.py Typed pages and chunks
     core/              Parsing, chunking, embeddings, FAISS, LLM client
   requirements.txt     Active runtime dependencies
+  requirements-dev.txt Test dependencies
+  tests/               Synthetic preparation and mocked pipeline tests
   README.md            Backend startup and API reference
 archive/legacy_backend/ Historical OpenAI/Supabase prototype; unsupported
 .env.example            Safe configuration template

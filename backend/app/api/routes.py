@@ -7,7 +7,7 @@ from pathlib import Path
 from fastapi import APIRouter, File, HTTPException, UploadFile
 
 from app.config import settings
-from app.core.chunker import chunk_text
+from app.core.chunker import chunk_document
 from app.core.embeddings import _get_model
 from app.core.parser import extract_text
 from app.core.vector_store import vector_store
@@ -18,11 +18,11 @@ router = APIRouter()
 
 def _process_upload(file_path: Path, content_type: str | None, filename: str) -> None:
     """Sync pipeline: extract text -> chunk -> embed -> add to FAISS."""
-    text = extract_text(file_path, content_type, filename)
-    if not text or not text.strip():
-        raise ValueError("No text could be extracted from the file.")
+    pages = extract_text(file_path, content_type, filename)
     model = _get_model()
-    chunks = chunk_text(text, tokenizer=model.tokenizer)
+    chunks = chunk_document(
+        pages, tokenizer=model.tokenizer, max_sequence_length=model.max_seq_length
+    )
     if not chunks:
         raise ValueError("No chunks produced from the document.")
     vector_store.clear()
@@ -91,8 +91,9 @@ async def ask(body: AskRequest) -> AskResponse:
         question,
         settings.top_k,
     )
-    context = "\n\n".join(sources)
+    source_texts = [chunk.content for chunk in sources]
+    context = "\n\n".join(source_texts)
 
     answer = await asyncio.to_thread(generate_answer, question, context)
 
-    return AskResponse(answer=answer, sources=sources)
+    return AskResponse(answer=answer, sources=source_texts)

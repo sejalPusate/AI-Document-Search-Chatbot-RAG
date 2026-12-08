@@ -7,6 +7,7 @@ from typing import Any, Optional
 import numpy as np
 
 from app.config import settings
+from app.models.documents import DocumentChunk
 from app.core.embeddings import get_embedding, get_embeddings
 
 
@@ -22,7 +23,7 @@ class VectorStore:
 
     def __init__(self) -> None:
         self._index: Any = None  # faiss.IndexFlatIP
-        self._chunks: list[str] = []
+        self._chunks: list[DocumentChunk] = []
         self._dim: Optional[int] = None
 
     def is_empty(self) -> bool:
@@ -33,13 +34,13 @@ class VectorStore:
         self._chunks = []
         self._dim = None
 
-    def add_chunks(self, chunks: list[str]) -> None:
+    def add_chunks(self, chunks: list[DocumentChunk]) -> None:
         """Index text chunks: compute embeddings and add to FAISS (cosine similarity)."""
         import faiss
 
         if not chunks:
             return
-        embeddings = get_embeddings(chunks)
+        embeddings = get_embeddings([chunk.content for chunk in chunks])
         embeddings = _normalize(embeddings)
         dim = embeddings.shape[1]
         if self._index is None:
@@ -50,7 +51,7 @@ class VectorStore:
         self._index.add(embeddings)
         self._chunks.extend(chunks)
 
-    def search(self, query: str, k: int | None = None) -> list[str]:
+    def search(self, query: str, k: int | None = None) -> list[DocumentChunk]:
         """Return top-k most similar chunks for the query (cosine similarity)."""
         k = k or settings.top_k
         if self.is_empty():
