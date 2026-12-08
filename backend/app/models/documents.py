@@ -21,3 +21,10 @@ class DocumentChunk:
     page_number: int | None
     chunk_index: int
     token_count: int
+
+
+@dataclass(frozen=True)
+class RetrievalResult(DocumentChunk):
+    """Cosine similarity is a ranking score, not answer confidence."""
+
+    similarity_score: float

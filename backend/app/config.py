@@ -19,7 +19,8 @@ class Settings(BaseSettings):
     llm_model: str = "mistralai/Mistral-7B-Instruct-v0.2"
     chunk_size: int = Field(default=200, gt=0)
     chunk_overlap: int = Field(default=50, ge=0)
-    top_k: int = 3
+    embedding_batch_size: int = Field(default=32, gt=0)
+    top_k: int = Field(default=3, gt=0)
 
     @model_validator(mode="after")
     def validate_chunk_window(self) -> "Settings":

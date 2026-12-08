@@ -20,8 +20,8 @@ def client(monkeypatch, tokenizer):
     store = VectorStore()
     monkeypatch.setattr(routes, "vector_store", store)
     monkeypatch.setattr(routes, "_get_model", lambda: SimpleNamespace(tokenizer=tokenizer, max_seq_length=256))
-    monkeypatch.setattr(module, "get_embeddings", lambda texts: np.array([[1., i + 1.] for i in range(len(texts))]))
-    monkeypatch.setattr(module, "get_embedding", lambda text: np.array([1., 1.]))
+    monkeypatch.setattr(module, "get_embeddings", lambda texts: np.array([[1., i + 1.] + [0.] * 382 for i in range(len(texts))]))
+    monkeypatch.setattr(module, "get_embedding", lambda text: np.array([1., 1.] + [0.] * 382))
     monkeypatch.setattr(llm, "generate_answer", lambda question, context: "mock answer: " + context)
     with TestClient(app) as client:
         yield client, store
@@ -57,3 +57,25 @@ def test_upload_errors_are_400(client, filename, data, message):
     assert response.status_code == 400
     assert message in response.json()["detail"]
     assert store.is_empty()
+
+
+def test_failed_upload_preserves_previous_document(client, monkeypatch):
+    http, store = client
+    assert http.post("/upload", files={"file": ("old.txt", b"Old policy")}).status_code == 200
+    module = importlib.import_module("app.core.vector_store")
+    def fail(_):
+        raise RuntimeError("Synthetic embedding failure")
+    monkeypatch.setattr(module, "get_embeddings", fail)
+    assert http.post("/upload", files={"file": ("new.txt", b"New policy")}).status_code == 500
+    assert store.search("policy")[0].filename == "old.txt"
+
+
+def test_retrieval_validation_error_is_400(client, monkeypatch):
+    http, store = client
+    assert http.post("/upload", files={"file": ("old.txt", b"Policy")}).status_code == 200
+    def fail(*args):
+        raise ValueError("Embedding input exceeds the effective token limit 256")
+    monkeypatch.setattr(store, "search", fail)
+    response = http.post("/ask", json={"question": "long query"})
+    assert response.status_code == 400
+    assert "token limit" in response.json()["detail"]

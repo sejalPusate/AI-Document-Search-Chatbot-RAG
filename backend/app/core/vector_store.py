@@ -1,67 +1,78 @@
-"""In-memory FAISS vector store for document chunks (cosine similarity)."""
+"""Atomic in-memory document snapshots using exact FAISS cosine search."""
 
-from __future__ import annotations
-
-from typing import Any, Optional
+from dataclasses import asdict
+from threading import Lock
+from typing import Any
 
 import numpy as np
 
 from app.config import settings
-from app.models.documents import DocumentChunk
-from app.core.embeddings import get_embedding, get_embeddings
+from app.models.documents import DocumentChunk, RetrievalResult
+from app.core.embeddings import DIMENSION, get_embedding, get_embeddings, validate_vectors
 
 
-def _normalize(x: np.ndarray) -> np.ndarray:
-    """L2-normalize for cosine similarity via dot product."""
-    norm = np.linalg.norm(x, axis=1, keepdims=True)
-    norm = np.where(norm == 0, 1.0, norm)
-    return (x / norm).astype(np.float32)
+def _normalize(values: np.ndarray) -> np.ndarray:
+    values = np.asarray(values)
+    if values.ndim != 2:
+        raise ValueError("Embeddings must be a two-dimensional array.")
+    values = validate_vectors(values, values.shape[0])
+    # Float64 norms avoid overflow for large but finite float32 inputs.
+    norms = np.linalg.norm(values.astype(np.float64), axis=1, keepdims=True)
+    return np.ascontiguousarray(values / norms, dtype=np.float32)
 
 
 class VectorStore:
-    """FAISS-backed in-memory store for a single document session."""
+    """Single-document store; readers retain a coherent immutable snapshot."""
 
     def __init__(self) -> None:
-        self._index: Any = None  # faiss.IndexFlatIP
-        self._chunks: list[DocumentChunk] = []
-        self._dim: Optional[int] = None
+        self._lock = Lock()
+        self._state: tuple[Any, tuple[DocumentChunk, ...]] | None = None
 
     def is_empty(self) -> bool:
-        return len(self._chunks) == 0
+        with self._lock:
+            return self._state is None
 
     def clear(self) -> None:
-        self._index = None
-        self._chunks = []
-        self._dim = None
+        with self._lock:
+            self._state = None
 
-    def add_chunks(self, chunks: list[DocumentChunk]) -> None:
-        """Index text chunks: compute embeddings and add to FAISS (cosine similarity)."""
+    def replace_chunks(self, chunks: list[DocumentChunk]) -> None:
+        """Build privately, then publish together. Failures retain the old index."""
         import faiss
 
-        if not chunks:
-            return
-        embeddings = get_embeddings([chunk.content for chunk in chunks])
-        embeddings = _normalize(embeddings)
-        dim = embeddings.shape[1]
-        if self._index is None:
-            self._index = faiss.IndexFlatIP(dim)
-            self._dim = dim
-        elif self._dim != dim:
-            raise ValueError("Embedding dimension mismatch with existing index.")
-        self._index.add(embeddings)
-        self._chunks.extend(chunks)
+        if not chunks or any(not isinstance(c, DocumentChunk) or not c.content.strip() for c in chunks):
+            raise ValueError("Indexing requires nonempty DocumentChunk records.")
+        records = tuple(chunks)
+        vectors = validate_vectors(get_embeddings([c.content for c in records]), len(records))
+        index = faiss.IndexFlatIP(DIMENSION)
+        index.add(_normalize(vectors))
+        if index.ntotal != len(records):
+            raise ValueError("FAISS vector count does not match chunk count.")
+        with self._lock:
+            self._state = (index, records)
 
-    def search(self, query: str, k: int | None = None) -> list[DocumentChunk]:
-        """Return top-k most similar chunks for the query (cosine similarity)."""
-        k = k or settings.top_k
-        if self.is_empty():
+    def search(self, query: str, k: int | None = None) -> list[RetrievalResult]:
+        """Return descending cosine matches, with no relevance threshold."""
+        if not isinstance(query, str) or not query.strip():
+            raise ValueError("Question must be a nonempty string.")
+        k = settings.top_k if k is None else k
+        if isinstance(k, bool) or not isinstance(k, int) or k <= 0:
+            raise ValueError("top_k must be a positive integer.")
+        with self._lock:
+            snapshot = self._state
+        if snapshot is None:
             return []
-        k = min(k, len(self._chunks))
-        query_embedding = get_embedding(query).reshape(1, -1)
-        query_embedding = _normalize(query_embedding)
-        scores, indices = self._index.search(query_embedding, k)
-        return [self._chunks[i] for i in indices[0].tolist()]
+        index, records = snapshot
+        vector = np.asarray(get_embedding(query.strip()))
+        if vector.shape != (DIMENSION,):
+            raise ValueError("Question embedding must be a 384-dimensional vector.")
+        scores, indices = index.search(_normalize(vector.reshape(1, -1)), min(k, len(records)))
+        results = []
+        for score, position in zip(scores[0], indices[0]):
+            if not 0 <= position < len(records) or not np.isfinite(score):
+                raise RuntimeError("FAISS returned an invalid search result.")
+            results.append(RetrievalResult(**asdict(records[position]), similarity_score=float(score)))
+        return sorted(results, key=lambda result: result.similarity_score, reverse=True)
 
 
-# Single global store for the MVP (single document session)
 vector_store = VectorStore()

@@ -36,8 +36,8 @@ CORS allows localhost and 127.0.0.1 on port 3000. No frontend exists yet.
 
 The chunking termination defect is fixed. Document preparation is tested with
 synthetic PDFs/TXT and a deterministic tokenizer double. Upload integration uses
-real FastAPI and FAISS with fake embeddings and generation. Full RAG with the
-actual embedding model and hosted LLM has not been validated by these tests.
+real FastAPI and FAISS with fake embeddings and generation. Actual MiniLM and FAISS retrieval have also been verified on synthetic policies.
+Hosted generation remains unvalidated.
 
 FAISS is in memory, global per process, and replaced on each successful upload.
 Sources are raw text, without filenames or page citations. There is no auth,
@@ -110,3 +110,68 @@ This exercises real model loading/embedding (and may download model files on fir
 use); it does not call the hosted answer model. Use only synthetic data for setup
 verification. Metadata preservation is asserted by `tests/test_upload.py`; the
 upload response intentionally remains a success message.
+
+## Step 3: embeddings and semantic retrieval
+
+The embedding service first reuses `backend/data/models/all-MiniLM-L6-v2` when
+available; otherwise it loads the configured model through Sentence Transformers
+and its normal cache. A lock around cached loading ensures concurrent initial
+requests share one model instance. `EMBEDDING_BATCH_SIZE` defaults to 32 and must
+be positive. Documents and queries use the same stripped text and model pipeline.
+Empty lists return `(0, 384)` without loading a model; blank individual inputs are
+rejected. Inputs exceeding the effective token limit, including special tokens,
+are rejected before encoding. No silent query or chunk truncation is allowed.
+
+Outputs must have exactly one 384-dimensional vector per input, finite float32
+values and nonzero norms. Both indexing and search normalize vectors with the same
+L2 procedure, so FAISS `IndexFlatIP` scores represent cosine similarity. Float64
+norm computation avoids overflow before returning contiguous float32 vectors.
+
+`VectorStore.replace_chunks()` replaces the single document. It constructs and
+validates a new index and immutable metadata tuple before publishing them together
+under a lock. Failure leaves the old snapshot usable. A search captures one
+snapshot before embedding its query; concurrent replacement cannot change its
+vector-to-metadata mapping. Concurrent writers use last-completed-publication wins.
+This is in-process consistency, not persistent or multi-worker shared storage.
+
+`search(question, k=None)` rejects blank questions and non-positive/noninteger k,
+uses configured `TOP_K=3` when omitted, and returns up to the available chunk count.
+Results are descending `RetrievalResult` records with all `DocumentChunk` fields
+plus `similarity_score`. There is no threshold; scores are not answer confidence.
+`/ask` still returns `{answer, sources: [text, ...]}`. HTTP handling returns input
+validation errors as 400 and embedding-service failures as server errors.
+
+### Offline and real-model checks
+
+From `backend`, run deterministic tests (fake embeddings, real FAISS):
+
+```powershell
+.\venv\Scripts\python.exe -m pytest -q -m "not integration"
+```
+
+The real retrieval test uses the application's saved model at the following exact
+path. It creates a five-page synthetic policy PDF in Pytest temporary storage and
+writes all five ranked matches per question to ignored
+`backend/tmp/semantic-retrieval-results.json`. No actual enterprise documents or
+hosted generation calls are used. Run both real-model tests:
+
+```powershell
+$env:KNOWVIA_TEST_MODEL_DIR = (Resolve-Path '.\data\models\all-MiniLM-L6-v2').Path
+$env:HF_HUB_OFFLINE = '1'
+$env:TRANSFORMERS_OFFLINE = '1'
+.\venv\Scripts\python.exe -m pytest -q -m integration
+Get-Content .\tmp\semantic-retrieval-results.json
+Remove-Item Env:KNOWVIA_TEST_MODEL_DIR, Env:HF_HUB_OFFLINE, Env:TRANSFORMERS_OFFLINE
+```
+
+Omit `-m integration` to run ordinary and real-model tests together. Both integration
+tests skip without the opt-in variable. The Step 3 retrieval test specifically
+uses the application's local snapshot location; the Step 2 token-limit test also
+supports a different local snapshot path when selected on its own.
+
+The synthetic fixture has explicit answers for annual leave, remote work, IT
+security, onboarding and expense reimbursement. Direct and paraphrased questions
+must rank the expected page first. The unrelated Neptune question intentionally
+still returns neighbors: a vector index always finds the closest stored vectors
+when nonempty, even if none answers the question. This small deterministic fixture
+is a regression check, not a general accuracy benchmark or relevance threshold.

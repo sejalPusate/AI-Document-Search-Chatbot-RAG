@@ -25,8 +25,7 @@ def _process_upload(file_path: Path, content_type: str | None, filename: str) ->
     )
     if not chunks:
         raise ValueError("No chunks produced from the document.")
-    vector_store.clear()
-    vector_store.add_chunks(chunks)
+    vector_store.replace_chunks(chunks)
 
 
 @router.post("/upload", response_model=UploadResponse)
@@ -86,11 +85,12 @@ async def ask(body: AskRequest) -> AskResponse:
     if not question:
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
 
-    sources = await asyncio.to_thread(
-        vector_store.search,
-        question,
-        settings.top_k,
-    )
+    try:
+        sources = await asyncio.to_thread(vector_store.search, question, settings.top_k)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=500, detail="Semantic retrieval failed.") from exc
     source_texts = [chunk.content for chunk in sources]
     context = "\n\n".join(source_texts)
 
