@@ -22,7 +22,7 @@ def client(monkeypatch, tokenizer):
     monkeypatch.setattr(routes, "_get_model", lambda: SimpleNamespace(tokenizer=tokenizer, max_seq_length=256))
     monkeypatch.setattr(module, "get_embeddings", lambda texts: np.array([[1., i + 1.] + [0.] * 382 for i in range(len(texts))]))
     monkeypatch.setattr(module, "get_embedding", lambda text: np.array([1., 1.] + [0.] * 382))
-    monkeypatch.setattr(llm, "generate_answer", lambda question, context: "mock answer: " + context)
+    monkeypatch.setattr(llm, "generate_answer", lambda question, chunks: "mock answer: " + "\n".join(c.content for c in chunks))
     with TestClient(app) as client:
         yield client, store
 

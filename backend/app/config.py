@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from pydantic import Field, model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings
 
 
@@ -14,9 +14,18 @@ def _env_path() -> Path:
 class Settings(BaseSettings):
     """Application settings loaded from environment."""
 
-    hf_token: str = ""
+    hf_token: SecretStr = SecretStr("")
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
-    llm_model: str = "mistralai/Mistral-7B-Instruct-v0.2"
+    llm_model: str = ""
+    llm_enabled: bool = False
+    llm_endpoint: str = "https://router.huggingface.co/v1/chat/completions"
+    llm_temperature: float = Field(default=0.2, ge=0, le=2, allow_inf_nan=False)
+    llm_timeout_seconds: float = Field(default=60, gt=0, le=300, allow_inf_nan=False)
+    llm_max_output_tokens: int = Field(default=256, gt=0, le=8192)
+    llm_context_max_bytes: int = Field(default=12000, ge=1024)
+    llm_max_retries: int = Field(default=2, ge=0, le=3)
+    llm_retry_base_seconds: float = Field(default=1, gt=0, le=10, allow_inf_nan=False)
+    llm_retry_max_seconds: float = Field(default=10, gt=0, le=60, allow_inf_nan=False)
     chunk_size: int = Field(default=200, gt=0)
     chunk_overlap: int = Field(default=50, ge=0)
     embedding_batch_size: int = Field(default=32, gt=0)

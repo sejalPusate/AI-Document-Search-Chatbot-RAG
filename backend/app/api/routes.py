@@ -73,7 +73,7 @@ async def upload(file: UploadFile = File(...)) -> UploadResponse:
 @router.post("/ask", response_model=AskResponse)
 async def ask(body: AskRequest) -> AskResponse:
     """Retrieve relevant chunks, call HuggingFace Mistral 7B, return answer and sources."""
-    from app.core.llm import generate_answer
+    from app.core.llm import LLMError, generate_answer, prepare_prompt
 
     if vector_store.is_empty():
         raise HTTPException(
@@ -91,9 +91,11 @@ async def ask(body: AskRequest) -> AskResponse:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail="Semantic retrieval failed.") from exc
-    source_texts = [chunk.content for chunk in sources]
-    context = "\n\n".join(source_texts)
-
-    answer = await asyncio.to_thread(generate_answer, question, context)
+    try:
+        prompt = prepare_prompt(question, sources)
+        source_texts = [chunk.content for chunk in prompt.chunks]
+        answer = await asyncio.to_thread(generate_answer, question, list(prompt.chunks))
+    except LLMError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
 
     return AskResponse(answer=answer, sources=source_texts)

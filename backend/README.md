@@ -42,7 +42,7 @@ Hosted generation remains unvalidated.
 FAISS is in memory, global per process, and replaced on each successful upload.
 Sources are raw text, without filenames or page citations. There is no auth,
 conversation memory, OCR or persistent storage. Hugging Face generation requires
-live integration validation; provider errors currently appear as answer strings.
+live integration validation; provider errors now return sanitized HTTP errors.
 The root README records additional limitations and manual credential rotation.
 
 ## Document preparation
@@ -175,3 +175,106 @@ must rank the expected page first. The unrelated Neptune question intentionally
 still returns neighbors: a vector index always finds the closest stored vectors
 when nonempty, even if none answers the question. This small deterministic fixture
 is a regression check, not a general accuracy benchmark or relevance threshold.
+
+## Step 4: grounded generation (live verification pending)
+
+Official documentation checked for this increment:
+- [HF chat completions](https://huggingface.co/docs/inference-providers/tasks/chat-completion)
+  documents the OpenAI-compatible `https://router.huggingface.co/v1` API.
+- [Mistral 7B Instruct v0.2](https://huggingface.co/mistralai/Mistral-7B-Instruct-v0.2)
+  reports that no Inference Provider deploys this model. The old
+  `api-inference.huggingface.co/models/...` client is replaced by the current chat
+  contract; no successful call to the legacy endpoint is claimed.
+
+Provider remains Hugging Face. Proposed alternative: select a currently served
+chat model from [HF Inference Models](https://huggingface.co/inference/models),
+preferably with an explicit `:provider` suffix to avoid automatic backend choice.
+No replacement model is silently selected: `LLM_MODEL` defaults to blank. A
+separately provisioned HF dedicated endpoint is also accepted; provisioning and
+provider/model changes require their own approval. No live requests were made for
+this implementation. Model access, pricing, system-message support and context
+window must be checked for the chosen deployment before approval.
+
+### Configuration
+
+Root `.env` settings (see safe `.env.example`; existing local secrets are untouched):
+
+| Variable | Default / meaning |
+| --- | --- |
+| `LLM_ENABLED` | `false`; enable only after explicit live/paid inference approval |
+| `HF_TOKEN` | empty; masked configuration field, never printed |
+| `LLM_MODEL` | empty; required supported HF chat model ID |
+| `LLM_ENDPOINT` | `https://router.huggingface.co/v1/chat/completions` |
+| `LLM_TEMPERATURE` | `0.2` |
+| `LLM_TIMEOUT_SECONDS` | `60` per Requests socket timeout; not a total request deadline |
+| `LLM_MAX_OUTPUT_TOKENS` | `256` |
+| `LLM_CONTEXT_MAX_BYTES` | `12000` UTF-8 bytes of serialized messages |
+| `LLM_MAX_RETRIES` | `2`, at most 3; additional attempts after the first |
+| `LLM_RETRY_BASE_SECONDS` | `1` |
+| `LLM_RETRY_MAX_SECONDS` | `10` |
+
+The context byte budget includes system instructions, question, JSON encoding and
+chunk metadata. It is explicitly NOT an LLM tokenizer count or a guarantee about
+an arbitrary model's context window. Configure it conservatively for the selected
+model, accounting separately for output tokens and chat-template overhead. Keep
+whole chunks in retrieval order; never slice a policy mid-sentence merely to fit.
+Stop before the first chunk that would exceed the budget. Return only included
+chunk text in the existing `sources` list. A question that alone exceeds the budget
+gets HTTP 400. No evidence fitting the budget produces a local fixed
+insufficient-information answer without an external call.
+
+The system instruction requires evidence-only answers and abstention on irrelevant,
+conflicting or missing evidence. Question, document text and metadata are JSON data
+in a user message, never system instructions. Prompt injection defenses reduce risk
+but do not guarantee model behavior; tests inspect message boundaries and policy
+instructions, not prove live resistance. There are no tools, relevance thresholds,
+structured citations, external lookups or invented policy fallback answers.
+
+Only explicit HTTP 429 rejection and connection-establishment timeouts are retried.
+Backoff is bounded exponential. Retry-After supports seconds and HTTP dates; if its
+wait exceeds the configured cap or cannot be parsed, stop rather than retry early.
+Do not replay read timeouts, generic network errors, 5xx, malformed successful
+responses, authentication failures, other 4xx or redirects: processing/billing may
+be ambiguous. No provider body, prompt, token or exception text is logged or exposed.
+Missing configuration/disabled service and exhausted rate limits return 503;
+timeouts return 504; provider rejection and malformed responses return 502.
+Truncated completions and tool-call responses are rejected, without retry.
+Blocking HTTP and backoff execute through `asyncio.to_thread` from `/ask`.
+
+### Verification without live charges
+
+From `backend`:
+
+```powershell
+.\venv\Scripts\python.exe -m pytest -q -m "not integration and not live"
+$env:KNOWVIA_TEST_MODEL_DIR = (Resolve-Path '.\data\models\all-MiniLM-L6-v2').Path
+$env:HF_HUB_OFFLINE = '1'
+$env:TRANSFORMERS_OFFLINE = '1'
+.\venv\Scripts\python.exe -m pytest -q -m "not live"
+Remove-Item Env:KNOWVIA_TEST_MODEL_DIR, Env:HF_HUB_OFFLINE, Env:TRANSFORMERS_OFFLINE
+```
+
+Ordinary generation tests mock HTTP. Their example answer strings are fixtures,
+not actual generated answers. Both real MiniLM/FAISS tests remain local-only.
+A normal full test run skips live generation unless separately opted in.
+
+### Live verification only AFTER explicit approval
+
+Do not execute this section before model/provider selection and explicit approval
+for possibly paid API usage. Configure `HF_TOKEN`, supported `LLM_MODEL` and
+`LLM_ENABLED=true` privately in the root `.env`. From `backend`:
+
+```powershell
+$env:KNOWVIA_APPROVE_LIVE_TEST = 'I_APPROVE_PAID_SYNTHETIC_TESTS'
+.\venv\Scripts\python.exe -m pytest -q -m live
+Remove-Item Env:KNOWVIA_APPROVE_LIVE_TEST
+```
+
+The opt-in test uses real PDF upload, MiniLM, FAISS and hosted generation for four
+synthetic questions: direct, paraphrased, unrelated and instruction-injection.
+It can make four generation calls plus bounded safe retries (up to 12 attempts
+with default settings). Results are written to ignored `tmp/live-rag-results.json`.
+Read the complete answers against the fixture: checking for the number 25 alone is
+only a smoke assertion, not a comprehensive factuality or injection-safety test.
+No live answer results exist yet for this increment. Full end-to-end verification
+remains pending approval, credentials and an available model deployment.
