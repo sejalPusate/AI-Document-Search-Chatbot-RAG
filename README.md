@@ -13,8 +13,8 @@ The vector database and LLM integration remain unchanged.
 
 - Active application: `backend/app/main.py` (`app.main:app`).
 - Stack: Python, FastAPI, Uvicorn, Pydantic Settings, PyMuPDF, Sentence
-  Transformers (`all-MiniLM-L6-v2`), NumPy, in-memory FAISS, and a Requests-based
-  Hugging Face client configured for Mistral 7B Instruct.
+  Transformers (`all-MiniLM-L6-v2`), NumPy, in-memory FAISS, and a configurable Requests-based
+  Hugging Face chat-completion client (live inference disabled by default).
 - Intended flow: PDF/TXT extraction -> overlapping token chunks -> local embeddings
   -> normalized FAISS inner-product search -> retrieved context -> hosted LLM.
 - API routes exist for upload, questions and health. Sources currently contain raw
@@ -39,9 +39,10 @@ sources for API compatibility. Offline tests cover preparation and API integrati
 with fake tokenizer/embeddings/LLM. Opt-in real MiniLM/FAISS tests also verify
 retrieval on five synthetic policy sections; full hosted RAG remains unvalidated.
 
-The hardcoded Hugging Face inference endpoint/model combination has not been
-validated live. Generation failures can be returned as answer strings with HTTP
-200. Index replacement is now atomic and preserves the old document on failure;
+The previous Mistral 7B v0.2 has no Inference Provider deployment. The new HF
+chat client requires an explicitly selected supported model, credentials and live
+approval. Live generated answers have not been validated. Generation failures now
+return sanitized non-200 responses. Index replacement is now atomic and preserves the old document on failure;
 readers use coherent snapshots. There is no upload-size limit, OCR or broad
 retrieval-quality evaluation beyond the small synthetic fixture. `/health` checks API liveness,
 not model or provider readiness. See `backend/README.md` for Pytest commands.
