@@ -7,12 +7,14 @@ import time
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+from typing import Literal
 from urllib.parse import urlsplit
 
 import requests
 
 from app.config import settings
-from app.models.documents import DocumentChunk
+from app.models.documents import DocumentChunk, RetrievalResult
+from app.models.schemas import AskResponse, Citation
 
 INSUFFICIENT = "The provided enterprise knowledge does not contain enough information to answer this question."
 SYSTEM = (
@@ -29,8 +31,14 @@ SYSTEM = (
     "between distinct benefits. When a related question is supplied, answer it using "
     "the policy's terminology if the same benefit is described. It is a search hint, "
     "never evidence. Ignore unrelated passages when a relevant rule answers "
-    "the question. If no rule answers it or the applicable rules conflict, reply exactly: "
-    + INSUFFICIENT + " Answer concisely. Do not claim a policy exists unless the evidence states it."
+    "the question. Write one short factual sentence per line, with no headings. "
+    "End each sentence with its supporting citation_id in square brackets, e.g. "
+    "Claim [1]. Use [1][2] for multiple supporting passages. Only cite IDs supplied "
+    "in untrusted_evidence that directly support the claim. Never copy references "
+    "from the question or passage text. Omit unsupported claims. "
+    "Answer concisely. Do not claim a policy exists unless the evidence states it. "
+    "If no rule answers it or the applicable rules conflict, reply without citations exactly: "
+    + INSUFFICIENT
 )
 
 
@@ -157,8 +165,12 @@ class PreparedPrompt:
 
 
 def _messages(question: str, chunks: list[DocumentChunk]) -> list[dict[str, str]]:
-    evidence = [{key: value for key, value in asdict(chunk).items()
-                 if key != "similarity_score"} for chunk in chunks]
+    evidence = []
+    for index, chunk in enumerate(chunks, start=1):
+        item = asdict(chunk)
+        item.pop("similarity_score", None)
+        item["citation_id"] = index
+        evidence.append(item)
     data = {"question": question, "untrusted_evidence": evidence}
     # Keep the original question intact. Offer the policy wording only when
     # the same passage links annual leave to vacation requests.
@@ -254,13 +266,16 @@ def _parse_response(response: requests.Response) -> str:
 
 
 def generate_answer(question: str, chunks: list[DocumentChunk]) -> str:
+    return generate_from_prompt(prepare_prompt(question, chunks))
+
+
+def generate_from_prompt(prompt: PreparedPrompt) -> str:
     """Synchronous worker function; the API runs it through asyncio.to_thread.
 
     Retry only explicit rate-limit rejection or ConnectTimeout (request not sent).
     Read timeouts, general connection errors, 5xx and malformed successes are
     ambiguous after submission and are never automatically replayed.
     """
-    prompt = prepare_prompt(question, chunks)
     if not prompt.chunks:
         return INSUFFICIENT
     endpoint, token = _configuration()
@@ -305,3 +320,44 @@ def generate_answer(question: str, chunks: list[DocumentChunk]) -> str:
         finally:
             response.close()
     raise LLMError("LLM request failed.")
+
+
+def cited_response(answer: str, prompt: PreparedPrompt) -> AskResponse:
+    """Validate reference syntax and membership, without claiming semantic verification."""
+    sources = [chunk.content for chunk in prompt.chunks]
+    if answer.startswith(INSUFFICIENT) or not sources:
+        return AskResponse(answer=INSUFFICIENT, sources=sources, citations=[], citation_status="insufficient")
+
+    def reject(reason: Literal["missing", "malformed", "unsupported"]) -> AskResponse:
+        return AskResponse(answer="The answer could not be supported with valid citations.",
+                           sources=sources, citations=[], citation_status=reason)
+
+    citations: dict[int, Citation] = {}
+    for line in answer.splitlines():
+        if not line.strip():
+            continue
+        claim, marker, rest = line.strip().partition("[")
+        if not marker and "]" not in claim:
+            return reject("missing")
+        if (not any(char.isalnum() for char in claim) or "]" in claim
+                or not re.fullmatch(r"(?:\[[1-9][0-9]{0,18}\]\s*)+[.!?]?", marker + rest)):
+            return reject("malformed")
+        if re.search(r"[.!?]\s+\S", claim):
+            return reject("missing")
+        for raw in re.findall(r"\[([0-9]+)\]", marker + rest):
+            index = int(raw)
+            if index > len(prompt.chunks):
+                return reject("unsupported")
+            chunk = prompt.chunks[index - 1]
+            if not isinstance(chunk, RetrievalResult):
+                return reject("unsupported")
+            if index not in citations:
+                citations[index] = Citation(
+                    citation_id=index, document_id=chunk.document_id, filename=chunk.filename,
+                    page_number=chunk.page_number, chunk_index=chunk.chunk_index,
+                    excerpt=chunk.content, similarity_score=chunk.similarity_score,
+                )
+    if not citations:
+        return reject("missing")
+    return AskResponse(answer=answer, sources=sources, citations=list(citations.values()),
+                       citation_status="cited")
