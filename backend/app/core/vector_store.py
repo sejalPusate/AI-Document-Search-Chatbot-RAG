@@ -1,5 +1,6 @@
-"""Single-document indexing and exact cosine retrieval with PostgreSQL."""
+"""Multi-document indexing and exact cosine retrieval with PostgreSQL."""
 from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
 from typing import Iterator
 
@@ -9,8 +10,12 @@ from pgvector import Vector
 from psycopg import sql
 
 from app.config import settings
-from app.models.documents import DocumentChunk, RetrievalResult
+from app.models.documents import DocumentChunk, DocumentMetadata, RetrievalResult
 from app.core.embeddings import DIMENSION, get_embedding, get_embeddings, validate_vectors
+
+
+class DuplicateDocument(Exception):
+    """The original file bytes have already been indexed."""
 
 
 class StorageError(RuntimeError):
@@ -56,55 +61,95 @@ class VectorStore:
             return db.execute(sql.SQL("SELECT NOT EXISTS (SELECT FROM {})").format(
                 self.chunks)).fetchone()[0]
 
-    def replace_chunks(self, chunks: list[DocumentChunk]) -> None:
-        """Embed before the transaction. The singleton upsert serializes writers."""
+    def list_documents(self, limit: int = 50, offset: int = 0) -> list[DocumentMetadata]:
+        with connection() as db:
+            rows = db.execute(sql.SQL("""
+                SELECT id, filename, indexed_at, content_hash, file_size, file_type
+                FROM {} ORDER BY id DESC LIMIT %s OFFSET %s
+            """).format(self.documents), (limit, offset)).fetchall()
+        return [DocumentMetadata(*row) for row in rows]
+
+    def get_document(self, document_id: int) -> DocumentMetadata | None:
+        with connection() as db:
+            row = db.execute(sql.SQL("""
+                SELECT id, filename, indexed_at, content_hash, file_size, file_type
+                FROM {} WHERE id = %s
+            """).format(self.documents), (document_id,)).fetchone()
+        return DocumentMetadata(*row) if row else None
+
+    def delete_document(self, document_id: int) -> bool:
+        with connection() as db:
+            return db.execute(sql.SQL("DELETE FROM {} WHERE id = %s").format(
+                self.documents), (document_id,)).rowcount == 1
+
+    def _exists(self, digest: str) -> bool:
+        with connection() as db:
+            return db.execute(sql.SQL("SELECT 1 FROM {} WHERE content_hash = %s").format(
+                self.documents), (digest,)).fetchone() is not None
+
+    def ingest(self, chunks: list[DocumentChunk], content: bytes) -> int:
+        """Skip known duplicates before embedding. The unique index resolves races."""
+        if not content:
+            raise ValueError("File is empty.")
         if not chunks or any(not isinstance(c, DocumentChunk) or not c.content.strip() for c in chunks):
             raise ValueError("Indexing requires nonempty DocumentChunk records.")
         filename = chunks[0].filename
         if not filename.strip() or any(c.filename != filename for c in chunks):
             raise ValueError("Indexing requires one document filename.")
+        digest = sha256(content).hexdigest()
+        if self._exists(digest):
+            raise DuplicateDocument
         vectors = _normalize(validate_vectors(get_embeddings([c.content for c in chunks]), len(chunks)))
         rows = [(c.chunk_index, c.page_number, c.token_count, c.content, Vector(v).to_text())
                 for c, v in zip(chunks, vectors, strict=True)]
-        self._replace(filename, rows)
+        return self._insert(filename, digest, len(content), rows)
 
-    def _replace(self, filename: str, rows: list[tuple]) -> None:
+    def _insert(self, filename: str, digest: str, size: int, rows: list[tuple]) -> int:
         with connection() as db, db.cursor() as cur:
             cur.execute(sql.SQL("""
-                INSERT INTO {} (id, filename) VALUES (1, %s)
-                ON CONFLICT (id) DO UPDATE SET filename = EXCLUDED.filename, indexed_at = now()
-            """).format(self.documents), (filename,))
-            cur.execute(sql.SQL("DELETE FROM {} WHERE document_id = 1").format(self.chunks))
+                INSERT INTO {} (filename, content_hash, file_size, file_type)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (content_hash) DO NOTHING RETURNING id
+            """).format(self.documents), (filename, digest, size, Path(filename).suffix[1:].lower()))
+            inserted = cur.fetchone()
+            if not inserted:
+                raise DuplicateDocument
+            document_id = inserted[0]
             cur.executemany(sql.SQL("""
                 INSERT INTO {} (document_id, chunk_index, page_number, token_count, content, embedding)
-                VALUES (1, %s, %s, %s, %s, %s::extensions.vector)
-            """).format(self.chunks), rows)
+                VALUES (%s, %s, %s, %s, %s, %s::extensions.vector)
+            """).format(self.chunks), ((document_id, *row) for row in rows))
             if cur.rowcount != len(rows):
                 raise StorageError("Unexpected indexed vector count.")
+        return document_id
 
-    def search(self, query: str, k: int | None = None) -> list[RetrievalResult]:
+    def search(self, query: str, k: int | None = None,
+               document_id: int | None = None) -> list[RetrievalResult]:
         """One SQL statement reads metadata and scores from the same committed snapshot."""
         if not isinstance(query, str) or not query.strip():
             raise ValueError("Question must be a nonempty string.")
         k = settings.top_k if k is None else k
         if isinstance(k, bool) or not isinstance(k, int) or k <= 0:
             raise ValueError("top_k must be a positive integer.")
+        if document_id is not None and (type(document_id) is not int or not 0 < document_id < 2**63):
+            raise ValueError("Invalid document ID.")
         if self.is_empty():
             return []
         vector = np.asarray(get_embedding(query.strip()))
         if vector.shape != (DIMENSION,):
             raise ValueError("Question embedding must be a 384-dimensional vector.")
-        return self._nearest(Vector(_normalize(vector.reshape(1, -1))[0]).to_text(), k)
+        return self._nearest(Vector(_normalize(vector.reshape(1, -1))[0]).to_text(), k, document_id)
 
-    def _nearest(self, vector: str, k: int) -> list[RetrievalResult]:
+    def _nearest(self, vector: str, k: int, document_id: int | None) -> list[RetrievalResult]:
         statement = sql.SQL("""
             SELECT c.content, d.filename, c.page_number, c.chunk_index, c.token_count,
-                   1 - (c.embedding OPERATOR(extensions.<=>) %s::extensions.vector) AS score
+                   1 - (c.embedding OPERATOR(extensions.<=>) %s::extensions.vector) AS score, d.id
             FROM {} AS c JOIN {} AS d ON d.id = c.document_id
-            ORDER BY score DESC, c.chunk_index ASC LIMIT %s
+            WHERE (%s::bigint IS NULL OR d.id = %s::bigint)
+            ORDER BY score DESC, d.id, c.chunk_index LIMIT %s
         """).format(self.chunks, self.documents)
         with connection() as db:
-            rows = db.execute(statement, (vector, k)).fetchall()
+            rows = db.execute(statement, (vector, document_id, document_id, k)).fetchall()
         return [RetrievalResult(*row) for row in rows]
 
 

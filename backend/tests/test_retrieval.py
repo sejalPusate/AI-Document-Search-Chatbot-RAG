@@ -27,6 +27,10 @@ def store(monkeypatch, memory_store):
     return memory_store
 
 
+def ingest(store, records):
+    return store.ingest(records, repr(records).encode())
+
+
 def test_normalization():
     result = _normalize(np.array([vector(3, 4), vector(-5, 0)]))
     assert result.dtype == np.float32 and result.flags.c_contiguous
@@ -45,7 +49,7 @@ def test_cosine_ranking_and_metadata(store, monkeypatch):
     monkeypatch.setattr(store_module, "get_embeddings", lambda texts: np.array([
         vector(-1), vector(3, 4), vector(10)]))
     records = [chunk("opposite", 0), chunk("partial", 1), chunk("exact", 2)]
-    store.replace_chunks(records)
+    ingest(store, records)
     results = store.search(" query ", 10)
     assert [r.content for r in results] == ["exact", "partial", "opposite"]
     np.testing.assert_allclose([r.similarity_score for r in results], [1, .6, -1])
@@ -70,8 +74,8 @@ def test_empty_store_does_not_embed(store, monkeypatch):
 
 
 @pytest.mark.parametrize("failure", ["exception", "count", "zero", "database"])
-def test_failed_replacement_preserves_index(store, monkeypatch, failure):
-    store.replace_chunks([chunk("old")])
+def test_failed_ingestion_preserves_index(store, monkeypatch, failure):
+    ingest(store, [chunk("old")])
     def fail(*args):
         raise RuntimeError("simulated")
     if failure == "exception":
@@ -81,21 +85,21 @@ def test_failed_replacement_preserves_index(store, monkeypatch, failure):
     elif failure == "zero":
         monkeypatch.setattr(store_module, "get_embeddings", lambda _: np.zeros((1,384)))
     else:
-        monkeypatch.setattr(store, "_replace", fail)
+        monkeypatch.setattr(store, "_insert", fail)
     with pytest.raises((ValueError, RuntimeError)):
-        store.replace_chunks([chunk("new")])
+        ingest(store, [chunk("new")])
     assert store.search("query")[0].content == "old"
 
 
-def test_empty_replacement_rejected(store):
-    store.replace_chunks([chunk()])
+def test_empty_ingestion_rejected(store):
+    ingest(store, [chunk()])
     with pytest.raises(ValueError):
-        store.replace_chunks([])
+        ingest(store, [])
     assert not store.is_empty()
 
 
 def test_reader_sees_complete_snapshot_at_sql_query(store, monkeypatch):
-    store.replace_chunks([chunk("old", 8)])
+    ingest(store, [chunk("old", 8)])
     entered, release = Event(), Event()
     def delayed_query(_):
         entered.set()
@@ -106,16 +110,16 @@ def test_reader_sees_complete_snapshot_at_sql_query(store, monkeypatch):
         future = pool.submit(store.search, "query")
         try:
             assert entered.wait(5)
-            store.replace_chunks([chunk("new", 2), chunk("second", 3)])
+            ingest(store, [chunk("new", 2), chunk("second", 3)])
         finally:
             release.set()
         result = future.result(timeout=5)
-    assert [(r.content, r.page_number) for r in result] == [("new", 3), ("second", 4)]
-    assert len(store.search("query")) == 2
+    assert [(r.content, r.page_number) for r in result] == [("old", 9), ("new", 3), ("second", 4)]
+    assert len(store.search("query")) == 3
 
 
 def test_reads_during_index_build(store, monkeypatch):
-    store.replace_chunks([chunk("old")])
+    ingest(store, [chunk("old")])
     entered, release = Event(), Event()
     def delayed_encode(texts):
         entered.set()
@@ -123,19 +127,19 @@ def test_reads_during_index_build(store, monkeypatch):
         return np.array([vector() for _ in texts])
     monkeypatch.setattr(store_module, "get_embeddings", delayed_encode)
     with ThreadPoolExecutor() as pool:
-        future = pool.submit(store.replace_chunks, [chunk("new")])
+        future = pool.submit(ingest, store, [chunk("new")])
         try:
             assert entered.wait(5)
             assert store.search("query")[0].content == "old"
         finally:
             release.set()
         future.result(timeout=5)
-    assert store.search("query")[0].content == "new"
+    assert [r.content for r in store.search("query")] == ["old", "new"]
 
 
 @pytest.mark.parametrize("bad", [np.ones(383), np.full(384, np.nan), np.zeros(384), np.ones((1,384))])
 def test_invalid_query_vectors(store, monkeypatch, bad):
-    store.replace_chunks([chunk()])
+    ingest(store, [chunk()])
     monkeypatch.setattr(store_module, "get_embedding", lambda _: bad)
     with pytest.raises(ValueError):
         store.search("query")
@@ -143,7 +147,7 @@ def test_invalid_query_vectors(store, monkeypatch, bad):
 
 def test_mixed_filenames_rejected(store):
     with pytest.raises(ValueError, match="filename"):
-        store.replace_chunks([chunk(), DocumentChunk("other", "other.txt", None, 1, 2)])
+        ingest(store, [chunk(), DocumentChunk("other", "other.txt", None, 1, 2)])
     assert store.is_empty()
 
 

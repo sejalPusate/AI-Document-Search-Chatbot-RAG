@@ -28,7 +28,7 @@ def test_enterprise_semantic_retrieval(tmp_path, request, memory_store):
     assert len(chunks) == 5
     store = (VectorStore(request.getfixturevalue("database_schema"))
              if os.getenv("KNOWVIA_TEST_DATABASE") == "isolated" else memory_store)
-    store.replace_chunks(chunks)
+    store.ingest(chunks, path.read_bytes())
     report = []
     for question, expected_page in QUESTIONS:
         results = store.search(question, 5)

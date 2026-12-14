@@ -4,32 +4,36 @@ import asyncio
 import tempfile
 from pathlib import Path
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, File, HTTPException, Path as PathParam, Query, Response, UploadFile
 
 from app.config import settings
 from app.core.chunker import chunk_document
 from app.core.embeddings import _get_model
 from app.core.parser import extract_text
-from app.core.vector_store import StorageError, vector_store
+from app.core.vector_store import DuplicateDocument, StorageError, vector_store
+from app.models.documents import DocumentMetadata
 from app.models.schemas import AskRequest, AskResponse, UploadResponse
 
 router = APIRouter()
 
 
-def _process_upload(file_path: Path, content_type: str | None, filename: str) -> None:
-    """Sync pipeline: extract text -> chunk -> embed -> persist in PostgreSQL."""
-    pages = extract_text(file_path, content_type, filename)
+def _process_upload(content: bytes, content_type: str | None, filename: str) -> int:
+    """Keep temporary file I/O, hashing, embedding and database work off the event loop."""
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / ("upload" + Path(filename).suffix.lower())
+        path.write_bytes(content)
+        pages = extract_text(path, content_type, filename)
     model = _get_model()
     chunks = chunk_document(
         pages, tokenizer=model.tokenizer, max_sequence_length=model.max_seq_length
     )
     if not chunks:
         raise ValueError("No chunks produced from the document.")
-    vector_store.replace_chunks(chunks)
+    return vector_store.ingest(chunks, content)
 
 
 @router.post("/upload", response_model=UploadResponse)
-async def upload(file: UploadFile = File(...)) -> UploadResponse:
+async def upload(response: Response, file: UploadFile = File(...)) -> UploadResponse:
     """Accept a PDF or TXT file, extract text, chunk, embed, and store in PostgreSQL."""
     suffix = Path(file.filename or "").suffix.lower()
     if suffix not in (".pdf", ".txt"):
@@ -46,27 +50,51 @@ async def upload(file: UploadFile = File(...)) -> UploadResponse:
     if not content:
         raise HTTPException(status_code=400, detail="File is empty.")
 
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        tmp.write(content)
-        tmp_path = Path(tmp.name)
-
     try:
-        await asyncio.to_thread(
-            _process_upload,
-            tmp_path,
-            file.content_type,
-            file.filename or "document",
+        document_id = await asyncio.to_thread(
+            _process_upload, content, file.content_type, file.filename or "document"
         )
+    except DuplicateDocument:
+        raise HTTPException(status_code=409, detail="Document already indexed.") from None
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except StorageError:
         raise HTTPException(status_code=503, detail="Document storage unavailable.") from None
     except Exception:
         raise HTTPException(status_code=500, detail="Indexing failed.") from None
-    finally:
-        tmp_path.unlink(missing_ok=True)
-
+    response.headers["Location"] = f"/documents/{document_id}"
     return UploadResponse(message="Document indexed successfully")
+
+
+@router.get("/documents")
+def list_documents(limit: int = Query(50, ge=1, le=100),
+                   offset: int = Query(0, ge=0, le=2**63 - 1)) -> list[DocumentMetadata]:
+    try:
+        return vector_store.list_documents(limit, offset)
+    except StorageError:
+        raise HTTPException(503, "Document storage unavailable.") from None
+
+
+@router.get("/documents/{document_id}")
+def get_document(document_id: int = PathParam(gt=0, le=2**63 - 1)) -> DocumentMetadata:
+    try:
+        document = vector_store.get_document(document_id)
+    except StorageError:
+        raise HTTPException(503, "Document storage unavailable.") from None
+    if document is None:
+        raise HTTPException(404, "Document not found.")
+    return document
+
+
+@router.delete("/documents/{document_id}", status_code=204)
+def delete_document(document_id: int = PathParam(gt=0, le=2**63 - 1)) -> Response:
+    try:
+        deleted = vector_store.delete_document(document_id)
+    except StorageError:
+        raise HTTPException(503, "Document storage unavailable.") from None
+    if not deleted:
+        raise HTTPException(404, "Document not found.")
+    return Response(status_code=204)
 
 
 @router.post("/ask", response_model=AskResponse)
@@ -79,13 +107,15 @@ async def ask(body: AskRequest) -> AskResponse:
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
 
     try:
-        sources = await asyncio.to_thread(vector_store.search, question, settings.top_k)
+        sources = await asyncio.to_thread(vector_store.search, question, settings.top_k, body.document_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except StorageError:
         raise HTTPException(status_code=503, detail="Document storage unavailable.") from None
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail="Semantic retrieval failed.") from exc
+    if not sources and body.document_id is not None:
+        raise HTTPException(404, "Document not found.")
     if not sources:
         raise HTTPException(status_code=400, detail="No document indexed. Upload a PDF or TXT file first.")
     try:

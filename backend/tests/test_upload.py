@@ -1,5 +1,6 @@
 """Real FastAPI and parser with fake storage, tokenizer, embeddings and LLM."""
 
+from hashlib import sha256
 from types import SimpleNamespace
 import importlib
 
@@ -91,9 +92,50 @@ def test_storage_errors_are_sanitized(client, monkeypatch):
     http, store = client
     def unavailable(*args):
         raise StorageError("private diagnostic")
-    monkeypatch.setattr(store, "_replace", unavailable)
+    monkeypatch.setattr(store, "_insert", unavailable)
     monkeypatch.setattr(store, "search", unavailable)
     for result in (http.post("/upload", files={"file": ("x.txt", b"Example")}),
                    http.post("/ask", json={"question": "policy?"})):
         assert result.status_code == 503
         assert result.json() == {"detail": "Document storage unavailable."}
+
+
+def test_document_management_and_filtering(client):
+    http, store = client
+    assert http.get("/documents").json() == []
+    first = http.post("/upload", files={"file": ("same.txt", b"First policy")})
+    second = http.post("/upload", files={"file": ("same.txt", b"Second policy")})
+    assert first.json() == second.json() == {"message": "Document indexed successfully"}
+    one, two = first.headers["location"], second.headers["location"]
+    assert one != two
+    metadata = http.get(one).json()
+    assert metadata["file_size"] == len(b"First policy")
+    assert metadata["content_hash"] == sha256(b"First policy").hexdigest()
+    assert metadata["file_type"] == "txt" and metadata["filename"] == "same.txt"
+    assert "content" not in metadata and "embedding" not in metadata
+    assert http.get("/documents?limit=1&offset=1").json() == [metadata]
+    assert http.get("/documents?limit=101").status_code == 422
+    question = {"question": "policy"}
+    assert http.post("/ask", json=question).json()["sources"] == ["First policy", "Second policy"]
+    question["document_id"] = metadata["id"]
+    assert http.post("/ask", json=question).json()["sources"] == ["First policy"]
+    assert http.delete(one).status_code == 204
+    assert http.delete(one).status_code == http.get(one).status_code == 404
+    assert http.post("/ask", json=question).status_code == 404
+    assert http.get("/documents").json() == [http.get(two).json()]
+    assert http.post("/upload", files={"file": ("again.txt", b"First policy")}).status_code == 200
+
+
+def test_duplicate_bytes_skip_embedding(client, monkeypatch):
+    http, store = client
+    assert http.post("/upload", files={"file": ("first.txt", b"policy")}).status_code == 200
+    module = importlib.import_module("app.core.vector_store")
+    monkeypatch.setattr(module, "get_embeddings", lambda _: pytest.fail("duplicate embedding"))
+    assert http.post("/upload", files={"file": ("renamed.txt", b"policy")}).status_code == 409
+    assert len(store.list_documents()) == 1
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, "2", 2**63])
+def test_invalid_document_filter(client, bad):
+    http, _ = client
+    assert http.post("/ask", json={"question": "policy", "document_id": bad}).status_code == 422

@@ -7,9 +7,9 @@ import sys
 
 import numpy as np
 import pytest
-from psycopg import sql
+from concurrent.futures import ThreadPoolExecutor
 
-from app.core.vector_store import StorageError, VectorStore, connection
+from app.core.vector_store import DuplicateDocument, StorageError, VectorStore
 from app.models.documents import DocumentChunk
 
 pytestmark = pytest.mark.database
@@ -25,24 +25,51 @@ def test_postgres_cosine_rollback_and_cascade(database_schema, monkeypatch):
     monkeypatch.setattr(storage, "get_embedding", lambda _: vectors[2])
     records = [DocumentChunk("Synthetic ' text " + str(i), "test's.pdf", i + 1, i, 7)
                for i in range(4)]
-    store.replace_chunks(records)
+    first = store.ingest(records, b"first")
     reader = VectorStore(database_schema)
     matches = reader.search("synthetic", 10)
     assert [r.chunk_index for r in matches] == [2, 3, 1, 0]
     assert [r.similarity_score for r in matches] == pytest.approx([1, 1, .6, -1])
     assert (matches[0].filename, matches[0].page_number, matches[0].token_count) == ("test's.pdf", 3, 7)
     assert reader.search("synthetic", 2) == matches[:2]
-    # Violate the PK on the second insert, after the old rows were deleted.
-    duplicate = DocumentChunk("Synthetic replacement", "new.txt", None, 0, 3)
+    assert all(r.document_id == first for r in matches)
+    other = DocumentChunk("Synthetic additional", "new.txt", None, 0, 3)
+    # Fail after inserting a new parent and its first chunk.
     with pytest.raises(StorageError):
-        store.replace_chunks([duplicate, duplicate])
+        store.ingest([other, other], b"second")
     assert reader.search("synthetic", 10) == matches
-    store.replace_chunks([duplicate])
-    result, = reader.search("synthetic")
+    assert [d.id for d in reader.list_documents()] == [first]
+    second = store.ingest([other], b"second")
+    assert {r.document_id for r in reader.search("synthetic", 10)} == {first, second}
+    result, = reader.search("synthetic", document_id=second)
     assert result.filename == "new.txt" and result.page_number is None
-    with connection() as db:
-        db.execute(sql.SQL("DELETE FROM {}").format(store.documents))
+    assert reader.get_document(second).file_size == 6
+    assert reader.delete_document(first)
+    assert reader.search("synthetic", document_id=first) == []
+    assert reader.search("synthetic") == [result]
+    assert reader.delete_document(second)
     assert reader.is_empty()
+
+
+@pytest.mark.parametrize("database_schema", ["legacy"], indirect=True)
+def test_upgrade_and_concurrent_unique_hash(database_schema, monkeypatch):
+    store = VectorStore(database_schema)
+    old = store.get_document(1)
+    assert old.file_type == "pdf" and old.content_hash is None and old.file_size is None
+    monkeypatch.setattr(storage, "get_embedding", lambda _: np.ones(384))
+    assert store.search("old", document_id=1)[0].content == "legacy synthetic"
+    monkeypatch.setattr(storage, "get_embeddings", lambda _: np.ones((1, 384)))
+    # Force both writers past the pre-check to exercise the database constraint.
+    monkeypatch.setattr(store, "_exists", lambda _: False)
+    def upload(name):
+        try:
+            return store.ingest([DocumentChunk("same", name, None, 0, 3)], b"same")
+        except DuplicateDocument:
+            return None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(upload, ["a.txt", "b.txt"]))
+    assert results.count(None) == 1
+    assert len(store.list_documents()) == 2 and store.get_document(1) == old
 
 
 @pytest.mark.integration
@@ -83,3 +110,44 @@ with TestClient(app) as client:
                  "LLM_ENABLED": "false"},
         )
         assert result.returncode == 0, f"Backend process failed during {phase}"
+
+
+@pytest.mark.integration
+def test_multiple_uploads_real_retrieval(database_schema, monkeypatch):
+    """Real API, MiniLM and pgvector, with only generation mocked."""
+    if not os.getenv("KNOWVIA_TEST_MODEL_DIR"):
+        pytest.skip("Opt in with a local MiniLM snapshot")
+    from fastapi.testclient import TestClient
+    from app.api import routes
+    from app.core import llm
+    from app.main import app
+
+    store = VectorStore(database_schema)
+    monkeypatch.setattr(routes, "vector_store", store)
+    monkeypatch.setattr(llm, "generate_answer", lambda question, chunks: "synthetic answer")
+    with TestClient(app) as client:
+        def upload(name, content):
+            return client.post("/upload", files={"file": (name, content, "text/plain")})
+
+        vacation = b"Staff receive 25 paid annual leave days per calendar year."
+        security = b"Multi-factor authentication is mandatory for all corporate accounts."
+        first = upload("policy.txt", vacation)
+        second = upload("policy.txt", security)
+        assert first.status_code == second.status_code == 200
+        assert upload("copy.txt", vacation).status_code == 409
+        one, two = first.headers["location"], second.headers["location"]
+        documents = client.get("/documents").json()
+        assert len(documents) == 2
+        assert documents[0]["id"] == int(two.split("/")[-1])
+        assert client.get(one).json() == documents[1]
+        question = {"question": "Is multi-factor authentication mandatory?"}
+        result = client.post("/ask", json=question)
+        assert result.status_code == 200
+        assert "authentication" in result.json()["sources"][0].lower()
+        question["document_id"] = documents[1]["id"]
+        filtered = client.post("/ask", json=question).json()["sources"]
+        assert len(filtered) == 1 and "annual leave" in filtered[0].lower()
+        assert client.delete(one).status_code == 204
+        assert client.get(one).status_code == 404
+        assert client.post("/ask", json=question).status_code == 404
+        assert client.get(two).status_code == 200

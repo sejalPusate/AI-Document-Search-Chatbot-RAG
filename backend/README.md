@@ -26,8 +26,18 @@ remains on disk. Python 3.11 is the existing environment baseline.
 | Method | Route | Request | Response |
 | --- | --- | --- | --- |
 | GET | `/health` | None | `{"status":"ok"}` |
-| POST | `/upload` | Multipart field `file`, PDF or TXT | `{"message":"Document indexed successfully"}` when indexing succeeds |
-| POST | `/ask` | `{"question":"Your question?"}` | `{"answer":"...","sources":["passage", "..."]}` |
+| POST | `/upload` | Multipart `file`, PDF or TXT | 200 with the original `{"message":"Document indexed successfully"}` and a `Location: /documents/{id}` header. Duplicate bytes return 409. |
+| GET | `/documents` | Optional `limit` (1?100, default 50) and `offset` (default 0) | Array of metadata, highest ID first |
+| GET | `/documents/{id}` | Positive integer ID | Metadata or 404 |
+| DELETE | `/documents/{id}` | Positive integer ID | 204, empty body, or 404. Deletes only this document and its chunks. |
+| POST | `/ask` | `{"question":"Your question?"}` or `{"question":"Your question?","document_id":2}` | `{"answer":"...","sources":["passage", "..."]}`. Missing selected ID returns 404. Empty unfiltered knowledge base returns 400. |
+
+Metadata contains `id`, `filename`, `indexed_at`, `content_hash` (SHA-256 hex),
+`file_size` in bytes and `file_type` (`pdf` or `txt`). No text or embeddings are
+included in management responses. Omit `document_id` or use null for global search.
+Invalid IDs and pagination bounds return 422. Duplicate detection compares original
+bytes, so renamed copies conflict and changed files with the same name can coexist.
+Deleting a document permits re-upload. All callers share the same knowledge base.
 
 Interactive API docs: http://127.0.0.1:8000/docs.
 CORS allows localhost and 127.0.0.1 on port 3000. No frontend exists yet.
@@ -42,11 +52,16 @@ CORS allows localhost and 127.0.0.1 on port 3000. No frontend exists yet.
    as `backend/data/supabase-ca.crt`, or set `DATABASE_SSL_ROOT_CERT` to its absolute
    path. The connection enforces `verify-full` and a ten-second connect timeout.
 3. For a new Supabase project, review and run
-   [001_document_storage.sql](migrations/001_document_storage.sql) once in the
+   [001_document_storage.sql](migrations/001_document_storage.sql), followed by
+   [002_multi_document.sql](migrations/002_multi_document.sql), once in the
    Supabase SQL Editor as the backend owner. Requires the Supabase `extensions`
    schema, with pgvector installed there or available for installation. The script
    intentionally fails if the application schema already exists. Startup never
-   applies DDL. No old in-memory index is imported.
+   applies DDL. For an existing Step 5 installation, stop old writers and run only
+   002. It briefly locks the tables and retains the original row at ID 1. Its original
+   bytes were never stored, so its size and hash remain null and duplicate detection
+   cannot compare uploads against it. File type is inferred from its extension.
+   New IDs start at 2 and can have gaps. Do not run the Step 5 writer after upgrading.
 4. From `backend`, check the configured storage without printing the URI or text.
 
 ```powershell
@@ -58,7 +73,7 @@ RLS is enabled with no public policies. The migration revokes schema and table
 access from PUBLIC, anon, authenticated and service_role. The owner accesses the
 tables through Psycopg. Protect the owner's credentials and never ship them in a
 client. Database permissions do not authenticate FastAPI callers. Anyone with API
-access can replace or query this shared document. Bind to localhost for development.
+access can add, query or delete shared documents. Bind to localhost for development.
 
 ### Isolated database verification
 
@@ -79,8 +94,10 @@ try {
 ```
 
 Database tests create unique `knowvia_test_<uuid>` schemas with the migration's
-tables and drop only those schemas after testing. A forced duplicate index tests
-rollback after the old chunks have been removed. The restart check runs FastAPI
+tables and drop only those schemas after testing. A forced duplicate chunk index tests
+rollback after a new parent and its first chunk have been inserted. Other checks
+cover a populated Step 5 upgrade, concurrent duplicate uploads, filtered searches
+and deleting one document while preserving the others. The restart check runs FastAPI
 TestClient in two separate Python processes with real local MiniLM and PostgreSQL.
 The first uploads a synthetic document and tries a corrupt replacement. The second
 queries without uploading and checks the stored source. Generation is mocked.
@@ -89,7 +106,7 @@ without it. No hosted inference is needed for these checks.
 
 ## Current limitations
 
-The single persistent document is shared across workers and callers. There is no
+The persistent knowledge base is shared across workers and callers. There is no
 authentication, conversation memory, OCR or structured citation API. Questions
 and selected passages leave the backend when hosted generation is enabled.
 
@@ -145,7 +162,7 @@ That optional test uses real tokenization and embeddings in local-files-only mod
 it does not exercise the hosted LLM. Unit tests simulate token expansion during
 decode/re-encode and verify the effective limit, special-token budget and progress.
 
-A manual upload replaces the shared document. Use an empty development project.
+A manual upload adds a persistent document. Use synthetic data in a development project.
 For a manual upload, start the backend as above, then from a second repository-root
 PowerShell terminal create a synthetic TXT file and upload it:
 
@@ -173,14 +190,15 @@ are rejected before encoding. No silent query or chunk truncation is allowed.
 
 Each embedding must have 384 finite float32 components and a nonzero norm.
 The repository normalizes document and query vectors, then uses exact cosine
-similarity (one minus pgvector cosine distance) with chunk index as the tie-breaker.
+similarity (one minus pgvector cosine distance) with document ID then chunk index as tie-breakers.
 No approximate index or threshold is used.
 
-The singleton document row serializes concurrent writers through an upsert.
-Embeddings are computed before opening the write transaction. Metadata replacement,
-deleting old chunks and inserting new chunks commit together. Errors roll back
-the transaction. Readers join metadata and vectors in one ranked SQL statement,
-so a replacement during query embedding may select the newly committed document.
+The repository checks the SHA-256 hash before embedding. A unique constraint
+and conflict-aware insert prevent concurrent uploads from persisting a duplicate.
+Two simultaneous requests may both compute embeddings. Each new parent and its
+chunks commit in one transaction. Failed writes roll back without touching other
+documents. Filtering applies before the top-K limit. Each ranked result carries
+the document ID, filename, page, chunk index, token count, text and similarity.
 Connections close after each operation. Blocking work runs in worker threads.
 Database failures return a sanitized 503. Health remains a liveness check only.
 

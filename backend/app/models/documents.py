@@ -1,6 +1,7 @@
 """Typed document preparation records; indexes are document-wide and zero-based."""
 
 from dataclasses import dataclass
+from datetime import datetime
 
 
 @dataclass(frozen=True)
@@ -28,3 +29,14 @@ class RetrievalResult(DocumentChunk):
     """Cosine similarity is a ranking score, not answer confidence."""
 
     similarity_score: float
+    document_id: int
+
+
+@dataclass(frozen=True)
+class DocumentMetadata:
+    id: int
+    filename: str
+    indexed_at: datetime
+    content_hash: str | None
+    file_size: int | None
+    file_type: str | None
