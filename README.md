@@ -17,12 +17,12 @@ Step 4.1 adds free-only OpenRouter generation; one synthetic live RAG run passed
   OpenRouter chat-completion client (live inference disabled by default).
 - Intended flow: PDF/TXT extraction -> overlapping token chunks -> local embeddings
   -> exact pgvector cosine search -> retrieved context -> hosted LLM.
-- API routes exist for upload, questions and health. Sources currently contain raw
+- API routes support upload, document listing, metadata, deletion, questions and health. Sources currently contain raw
   passages, not document/page citations.
 - No frontend, authentication, user isolation, conversation
   history, or deployment pipeline is included.
-- Step 5 stores one shared document in PostgreSQL. Each successful upload replaces
-  it atomically for every worker. The data survives backend restarts.
+- Step 6 persists independent documents in PostgreSQL. Identical file bytes are
+  rejected with HTTP 409. Questions search all documents or one selected ID.
 - Retrieved passages and questions are sent to the external inference service.
   This is not a fully local or enterprise-ready data boundary.
 
@@ -43,8 +43,8 @@ Hugging Face live inference was blocked by billing. Generation now uses
 `liquid/lfm-3-1.7b:free` through OpenRouter, with paid models rejected,
 zero-price routing limits and provider fallbacks disabled. Live generated answers were checked against the four synthetic policy cases;
 this does not establish general factuality or prompt-injection resistance. Generation failures return sanitized non-200 responses.
-Index replacement is now atomic and preserves the old document on failure;
-readers use coherent snapshots. There is no upload-size limit, OCR or broad
+Each upload commits atomically and preserves existing documents on failure.
+Readers use coherent snapshots. There is no upload-size limit, OCR or broad
 retrieval-quality evaluation beyond the small synthetic fixture. `/health` checks API liveness,
 not model or provider readiness. See `backend/README.md` for Pytest commands.
 
@@ -81,9 +81,9 @@ from the backend directory.
 
 Follow [the database setup and verification guide](backend/README.md#step-5-postgresql-and-pgvector)
 before uploading. Set the private root `.env` Session pooler `DATABASE_URL` and
-install the database CA locally. Apply the migration once per new Supabase project.
+install the database CA locally. Apply migrations 001 then 002 once per new Supabase project. Existing Step 5 projects need only 002.
 The backend stores document text, metadata and vectors in the private `knowvia`
-schema. Only the current document is retained. Previous in-memory data requires
+schema. Each document is retained until explicitly deleted. Previous in-memory data requires
 re-upload. The current API has no authentication, so keep it on a trusted network.
 
 ## Local setup (Windows PowerShell)
