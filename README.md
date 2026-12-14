@@ -9,12 +9,12 @@ source citations.
 
 This repository contains an early backend prototype, not a completed enterprise
 product. Steps 2 and 3 add page-aware preparation and validated semantic retrieval.
-The vector database and LLM integration remain unchanged.
+Step 4.1 adds free-only OpenRouter generation; one synthetic live RAG run passed; a later run exposed inconsistent paraphrase answers.
 
 - Active application: `backend/app/main.py` (`app.main:app`).
 - Stack: Python, FastAPI, Uvicorn, Pydantic Settings, PyMuPDF, Sentence
   Transformers (`all-MiniLM-L6-v2`), NumPy, in-memory FAISS, and a configurable Requests-based
-  Hugging Face chat-completion client (live inference disabled by default).
+  OpenRouter chat-completion client (live inference disabled by default).
 - Intended flow: PDF/TXT extraction -> overlapping token chunks -> local embeddings
   -> normalized FAISS inner-product search -> retrieved context -> hosted LLM.
 - API routes exist for upload, questions and health. Sources currently contain raw
@@ -37,12 +37,13 @@ unsupported and textless/scanned documents produce clear errors; no OCR is added
 Metadata is retained in memory alongside FAISS vectors; `/ask` still returns text
 sources for API compatibility. Offline tests cover preparation and API integration
 with fake tokenizer/embeddings/LLM. Opt-in real MiniLM/FAISS tests also verify
-retrieval on five synthetic policy sections; full hosted RAG remains unvalidated.
+retrieval on five synthetic policy sections; the four-question hosted RAG fixture also passed on December 12, 2026.
 
-The previous Mistral 7B v0.2 has no Inference Provider deployment. The new HF
-chat client requires an explicitly selected supported model, credentials and live
-approval. Live generated answers have not been validated. Generation failures now
-return sanitized non-200 responses. Index replacement is now atomic and preserves the old document on failure;
+Hugging Face live inference was blocked by billing. Generation now uses
+`liquid/lfm-3-1.7b:free` through OpenRouter, with paid models rejected,
+zero-price routing limits and provider fallbacks disabled. Live generated answers were checked against the four synthetic policy cases;
+this does not establish general factuality or prompt-injection resistance. Generation failures return sanitized non-200 responses.
+Index replacement is now atomic and preserves the old document on failure;
 readers use coherent snapshots. There is no upload-size limit, OCR or broad
 retrieval-quality evaluation beyond the small synthetic fixture. `/health` checks API liveness,
 not model or provider readiness. See `backend/README.md` for Pytest commands.
@@ -86,10 +87,11 @@ python -m venv backend/venv
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 ```
 
-Edit the root `.env` privately to set `HF_TOKEN` to a newly issued token. Do not
+Edit the root `.env` privately to set `OPENROUTER_API_KEY` to your OpenRouter key. Do not
 paste credentials into source files or logs. The application resolves `.env` from
 the repository root regardless of the launch directory. Optional settings are
-listed in `.env.example`. The embedding model may download on first use; answer
+listed in `.env.example`. Update old `LLM_MODEL` and `LLM_ENDPOINT` overrides to
+the OpenRouter values there; enable `LLM_ENABLED` only after live-call approval. The embedding model may download on first use; answer
 generation requires external service access and a compatible model/API.
 
 Start the existing backend:

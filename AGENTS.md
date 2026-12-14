@@ -15,7 +15,7 @@ storage, change model providers, or refactor unrelated code without task scope.
 - `models/` owns Pydantic request/response contracts.
 - `core/` owns parsing, chunking, embedding, vector search and LLM integration.
 - `config.py` owns environment settings; `.env` resolves from the repository root.
-- Preserve the existing MiniLM -> in-memory FAISS -> Hugging Face architecture
+- Preserve the existing MiniLM -> in-memory FAISS -> free-only OpenRouter architecture
   unless a scoped migration is requested.
 - `archive/legacy_backend/` is historical, unsupported source. Do not import it
   into active code or install its dependencies as active runtime requirements.

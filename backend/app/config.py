@@ -16,12 +16,14 @@ class Settings(BaseSettings):
 
     hf_token: SecretStr = SecretStr("")
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
-    llm_model: str = ""
+    openrouter_api_key: SecretStr = SecretStr("")
+    llm_provider: str = "openrouter"
+    llm_model: str = "liquid/lfm-3-1.7b:free"
     llm_enabled: bool = False
-    llm_endpoint: str = "https://router.huggingface.co/v1/chat/completions"
-    llm_temperature: float = Field(default=0.2, ge=0, le=2, allow_inf_nan=False)
+    llm_endpoint: str = "https://openrouter.ai/api/v1/chat/completions"
+    llm_temperature: float = Field(default=0, ge=0, le=2, allow_inf_nan=False)
     llm_timeout_seconds: float = Field(default=60, gt=0, le=300, allow_inf_nan=False)
-    llm_max_output_tokens: int = Field(default=256, gt=0, le=8192)
+    llm_max_output_tokens: int = Field(default=2048, gt=0, le=8192)
     llm_context_max_bytes: int = Field(default=12000, ge=1024)
     llm_max_retries: int = Field(default=2, ge=0, le=3)
     llm_retry_base_seconds: float = Field(default=1, gt=0, le=10, allow_inf_nan=False)
