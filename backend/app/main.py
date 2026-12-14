@@ -10,7 +10,7 @@ from app.api import router as api_router
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Lifespan: nothing to start/stop for in-memory MVP."""
+    """Lifespan: database connections are scoped to individual operations."""
     yield
 
 

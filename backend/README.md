@@ -13,7 +13,7 @@ and known blockers. From the repository root in Windows PowerShell:
 python -m venv backend/venv
 .\backend\venv\Scripts\python.exe -m pip install -r backend/requirements.txt
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
-# Edit the root .env privately and set OPENROUTER_API_KEY and the OpenRouter settings below.
+# Configure DATABASE_URL and TLS as described below. OpenRouter is optional for storage tests.
 cd backend
 .\venv\Scripts\python.exe -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
@@ -32,18 +32,66 @@ remains on disk. Python 3.11 is the existing environment baseline.
 Interactive API docs: http://127.0.0.1:8000/docs.
 CORS allows localhost and 127.0.0.1 on port 3000. No frontend exists yet.
 
+## Step 5 PostgreSQL and pgvector
+
+1. In the root `.env`, set `DATABASE_URL` to the Supabase Session pooler URI
+   on port 5432. The database path is normally `/postgres`, independent of the
+   project display name. Percent-encode credentials in the URI. Keep it server-side.
+2. Obtain the [Supabase database CA](https://supabase.com/docs/guides/platform/ssl-enforcement)
+   from Database Settings > SSL Configuration. Save the PEM certificate or CA bundle
+   as `backend/data/supabase-ca.crt`, or set `DATABASE_SSL_ROOT_CERT` to its absolute
+   path. The connection enforces `verify-full` and a ten-second connect timeout.
+3. For a new Supabase project, review and run
+   [001_document_storage.sql](migrations/001_document_storage.sql) once in the
+   Supabase SQL Editor as the backend owner. Requires the Supabase `extensions`
+   schema, with pgvector installed there or available for installation. The script
+   intentionally fails if the application schema already exists. Startup never
+   applies DDL. No old in-memory index is imported.
+4. From `backend`, check the configured storage without printing the URI or text.
+
+```powershell
+.\venv\Scripts\python.exe -c "from app.core.vector_store import vector_store; print('Database reachable. Empty:', vector_store.is_empty())"
+```
+
+The private `knowvia` schema is outside the public Data API. Keep it unexposed.
+RLS is enabled with no public policies. The migration revokes schema and table
+access from PUBLIC, anon, authenticated and service_role. The owner accesses the
+tables through Psycopg. Protect the owner's credentials and never ship them in a
+client. Database permissions do not authenticate FastAPI callers. Anyone with API
+access can replace or query this shared document. Bind to localhost for development.
+
+### Isolated database verification
+
+From `backend` with the saved MiniLM model installed, run in a fresh PowerShell window.
+The database role must be able to create and drop temporary test schemas.
+
+```powershell
+$env:KNOWVIA_TEST_DATABASE = 'isolated'
+$env:KNOWVIA_TEST_MODEL_DIR = (Resolve-Path '.\data\models\all-MiniLM-L6-v2').Path
+$env:HF_HUB_OFFLINE = '1'
+$env:TRANSFORMERS_OFFLINE = '1'
+$env:LLM_ENABLED = 'false'
+try {
+    .\venv\Scripts\python.exe -m pytest -q -m "not live"
+} finally {
+    Remove-Item Env:KNOWVIA_TEST_DATABASE, Env:KNOWVIA_TEST_MODEL_DIR, Env:HF_HUB_OFFLINE, Env:TRANSFORMERS_OFFLINE, Env:LLM_ENABLED
+}
+```
+
+Database tests create unique `knowvia_test_<uuid>` schemas with the migration's
+tables and drop only those schemas after testing. A forced duplicate index tests
+rollback after the old chunks have been removed. The restart check runs FastAPI
+TestClient in two separate Python processes with real local MiniLM and PostgreSQL.
+The first uploads a synthetic document and tries a corrupt replacement. The second
+queries without uploading and checks the stored source. Generation is mocked.
+The five-page PDF test uses real pgvector with the opt-in above, or a memory double
+without it. No hosted inference is needed for these checks.
+
 ## Current limitations
 
-The chunking termination defect is fixed. Document preparation is tested with
-synthetic PDFs/TXT and a deterministic tokenizer double. Upload integration uses
-real FastAPI and FAISS with fake embeddings and generation. Actual MiniLM and FAISS retrieval have also been verified on synthetic policies.
-Hosted generation passed the four-question synthetic fixture on December 12, 2026.
-
-FAISS is in memory, global per process, and replaced on each successful upload.
-Sources are raw text, without filenames or page citations. There is no auth,
-conversation memory, OCR or persistent storage. OpenRouter generation requires
-live integration validation; provider errors now return sanitized HTTP errors.
-The root README records additional limitations and manual credential rotation.
+The single persistent document is shared across workers and callers. There is no
+authentication, conversation memory, OCR or structured citation API. Questions
+and selected passages leave the backend when hosted generation is enabled.
 
 ## Document preparation
 
@@ -70,7 +118,7 @@ settings are rejected, not silently truncated. Decoded chunks are re-tokenized a
 windows shortened if necessary, with a progress check after overlap adjustment.
 The tokenizer and effective limit are obtained from the existing MiniLM model.
 
-Metadata remains attached through FAISS search. The existing `/ask` response stays
+Metadata remains attached through pgvector search. The existing `/ask` response stays
 `{answer, sources: [text, ...]}`; exposing structured citations is a later increment.
 
 ## Automated verification
@@ -97,6 +145,7 @@ That optional test uses real tokenization and embeddings in local-files-only mod
 it does not exercise the hosted LLM. Unit tests simulate token expansion during
 decode/re-encode and verify the effective limit, special-token budget and progress.
 
+A manual upload replaces the shared document. Use an empty development project.
 For a manual upload, start the backend as above, then from a second repository-root
 PowerShell terminal create a synthetic TXT file and upload it:
 
@@ -122,17 +171,18 @@ Empty lists return `(0, 384)` without loading a model; blank individual inputs a
 rejected. Inputs exceeding the effective token limit, including special tokens,
 are rejected before encoding. No silent query or chunk truncation is allowed.
 
-Outputs must have exactly one 384-dimensional vector per input, finite float32
-values and nonzero norms. Both indexing and search normalize vectors with the same
-L2 procedure, so FAISS `IndexFlatIP` scores represent cosine similarity. Float64
-norm computation avoids overflow before returning contiguous float32 vectors.
+Each embedding must have 384 finite float32 components and a nonzero norm.
+The repository normalizes document and query vectors, then uses exact cosine
+similarity (one minus pgvector cosine distance) with chunk index as the tie-breaker.
+No approximate index or threshold is used.
 
-`VectorStore.replace_chunks()` replaces the single document. It constructs and
-validates a new index and immutable metadata tuple before publishing them together
-under a lock. Failure leaves the old snapshot usable. A search captures one
-snapshot before embedding its query; concurrent replacement cannot change its
-vector-to-metadata mapping. Concurrent writers use last-completed-publication wins.
-This is in-process consistency, not persistent or multi-worker shared storage.
+The singleton document row serializes concurrent writers through an upsert.
+Embeddings are computed before opening the write transaction. Metadata replacement,
+deleting old chunks and inserting new chunks commit together. Errors roll back
+the transaction. Readers join metadata and vectors in one ranked SQL statement,
+so a replacement during query embedding may select the newly committed document.
+Connections close after each operation. Blocking work runs in worker threads.
+Database failures return a sanitized 503. Health remains a liveness check only.
 
 `search(question, k=None)` rejects blank questions and non-positive/noninteger k,
 uses configured `TOP_K=3` when omitted, and returns up to the available chunk count.
@@ -143,10 +193,10 @@ validation errors as 400 and embedding-service failures as server errors.
 
 ### Offline and real-model checks
 
-From `backend`, run deterministic tests (fake embeddings, real FAISS):
+From `backend`, run deterministic tests (fake embeddings and storage):
 
 ```powershell
-.\venv\Scripts\python.exe -m pytest -q -m "not integration and not live"
+.\venv\Scripts\python.exe -m pytest -q -m "not integration and not live and not database"
 ```
 
 The real retrieval test uses the application's saved model at the following exact
@@ -176,7 +226,7 @@ still returns neighbors: a vector index always finds the closest stored vectors
 when nonempty, even if none answers the question. This small deterministic fixture
 is a regression check, not a general accuracy benchmark or relevance threshold.
 
-## Step 4.1: free-only OpenRouter generation (synthetic live verification passed)
+## Step 4.1: free-only OpenRouter generation (historical FAISS verification)
 
 Hosted generation now uses OpenRouter's OpenAI-compatible chat completions API.
 Selected model: `liquid/lfm-3-1.7b:free`, listed as free in the official
@@ -253,7 +303,7 @@ Blocking HTTP and backoff execute through `asyncio.to_thread` from `/ask`.
 From `backend`:
 
 ```powershell
-.\venv\Scripts\python.exe -m pytest -q -m "not integration and not live"
+.\venv\Scripts\python.exe -m pytest -q -m "not integration and not live and not database"
 $env:KNOWVIA_TEST_MODEL_DIR = (Resolve-Path '.\data\models\all-MiniLM-L6-v2').Path
 $env:HF_HUB_OFFLINE = '1'
 $env:TRANSFORMERS_OFFLINE = '1'
@@ -262,7 +312,7 @@ Remove-Item Env:KNOWVIA_TEST_MODEL_DIR, Env:HF_HUB_OFFLINE, Env:TRANSFORMERS_OFF
 ```
 
 Ordinary generation tests mock HTTP. Their example answer strings are fixtures,
-not actual generated answers. Both real MiniLM/FAISS tests remain local-only.
+not actual generated answers. MiniLM checks stay local unless isolated database testing is explicitly enabled.
 A normal full test run skips live generation unless separately opted in.
 
 ### Live verification only AFTER explicit approval
@@ -283,6 +333,7 @@ $env:LLM_TEMPERATURE = '0'
 $env:LLM_MAX_OUTPUT_TOKENS = '2048'
 $env:HF_HUB_OFFLINE = '1'
 $env:TRANSFORMERS_OFFLINE = '1'
+$env:KNOWVIA_TEST_DATABASE = 'isolated'
 $env:KNOWVIA_APPROVE_LIVE_TEST = 'I_APPROVE_FREE_SYNTHETIC_TESTS'
 try {
     .\venv\Scripts\python.exe -m pytest -q -m live
@@ -290,7 +341,7 @@ try {
         Get-Content .\tmp\live-rag-results.json
     }
 } finally {
-    Remove-Item Env:KNOWVIA_APPROVE_LIVE_TEST, Env:LLM_ENABLED, Env:LLM_PROVIDER, Env:LLM_MODEL, Env:LLM_ENDPOINT, Env:LLM_MAX_RETRIES, Env:LLM_TEMPERATURE, Env:LLM_MAX_OUTPUT_TOKENS, Env:HF_HUB_OFFLINE, Env:TRANSFORMERS_OFFLINE -ErrorAction SilentlyContinue
+    Remove-Item Env:KNOWVIA_TEST_DATABASE, Env:KNOWVIA_APPROVE_LIVE_TEST, Env:LLM_ENABLED, Env:LLM_PROVIDER, Env:LLM_MODEL, Env:LLM_ENDPOINT, Env:LLM_MAX_RETRIES, Env:LLM_TEMPERATURE, Env:LLM_MAX_OUTPUT_TOKENS, Env:HF_HUB_OFFLINE, Env:TRANSFORMERS_OFFLINE -ErrorAction SilentlyContinue
 }
 ```
 
@@ -299,7 +350,7 @@ This command disables retries, allowing at most four hosted attempts. A report m
 be stale if setup/upload fails before it is written; inspect its timestamp.
 The former paid-test approval string no longer enables the live test.
 
-The opt-in test uses real PDF upload, MiniLM, FAISS and hosted generation for four
+The opt-in test uses real PDF upload, MiniLM, isolated pgvector and hosted generation for four
 synthetic questions: direct, paraphrased, unrelated and instruction-injection.
 It can make four generation calls plus bounded safe retries (up to 12 attempts
 with default settings). Results are written to ignored `tmp/live-rag-results.json`.

@@ -1,4 +1,4 @@
-"""Real FastAPI, parser and FAISS; fake tokenizer/embeddings and LLM."""
+"""Real FastAPI and parser with fake storage, tokenizer, embeddings and LLM."""
 
 from types import SimpleNamespace
 import importlib
@@ -10,14 +10,14 @@ from fastapi.testclient import TestClient
 from app.api import routes
 from app.main import app
 from app.core import llm
-from app.core.vector_store import VectorStore
+from app.core.vector_store import StorageError
 from test_parser import pdf_bytes
 
 
 @pytest.fixture
-def client(monkeypatch, tokenizer):
+def client(monkeypatch, tokenizer, memory_store):
     module = importlib.import_module("app.core.vector_store")
-    store = VectorStore()
+    store = memory_store
     monkeypatch.setattr(routes, "vector_store", store)
     monkeypatch.setattr(routes, "_get_model", lambda: SimpleNamespace(tokenizer=tokenizer, max_seq_length=256))
     monkeypatch.setattr(module, "get_embeddings", lambda texts: np.array([[1., i + 1.] + [0.] * 382 for i in range(len(texts))]))
@@ -79,3 +79,21 @@ def test_retrieval_validation_error_is_400(client, monkeypatch):
     response = http.post("/ask", json={"question": "long query"})
     assert response.status_code == 400
     assert "token limit" in response.json()["detail"]
+
+
+def test_empty_ask(client):
+    http, _ = client
+    result = http.post("/ask", json={"question": "policy?"})
+    assert result.status_code == 400 and "No document" in result.json()["detail"]
+
+
+def test_storage_errors_are_sanitized(client, monkeypatch):
+    http, store = client
+    def unavailable(*args):
+        raise StorageError("private diagnostic")
+    monkeypatch.setattr(store, "_replace", unavailable)
+    monkeypatch.setattr(store, "search", unavailable)
+    for result in (http.post("/upload", files={"file": ("x.txt", b"Example")}),
+                   http.post("/ask", json={"question": "policy?"})):
+        assert result.status_code == 503
+        assert result.json() == {"detail": "Document storage unavailable."}

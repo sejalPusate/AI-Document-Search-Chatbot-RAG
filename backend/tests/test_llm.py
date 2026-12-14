@@ -414,7 +414,7 @@ def test_live_verification_stops_after_first_failure(monkeypatch, tmp_path):
     context.__exit__ = Mock(return_value=False)
     monkeypatch.setattr(test_live_rag, "TestClient", Mock(return_value=context))
     with pytest.raises(AssertionError, match="rate_limited"):
-        test_live_rag.test_live_synthetic_policy_rag(tmp_path, monkeypatch)
+        test_live_rag.test_live_synthetic_policy_rag(tmp_path, monkeypatch, Mock())
     assert client.post.call_count == 2  # One upload and one question only.
     report = json.loads((tmp_path / "tmp/live-rag-results.json").read_text())
     assert len(report) == 1 and report[0]["status"] == 503

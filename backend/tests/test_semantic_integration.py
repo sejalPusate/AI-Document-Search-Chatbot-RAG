@@ -1,4 +1,4 @@
-"""Actual MiniLM + parser/chunker + FAISS. No hosted generation."""
+"""Actual MiniLM + parser/chunker with mocked storage or opt-in pgvector. No hosted generation."""
 import json
 import os
 from dataclasses import asdict
@@ -14,7 +14,7 @@ from enterprise_fixture import QUESTIONS, write_policy_pdf
 
 
 @pytest.mark.integration
-def test_enterprise_semantic_retrieval(tmp_path):
+def test_enterprise_semantic_retrieval(tmp_path, request, memory_store):
     if not os.getenv("KNOWVIA_TEST_MODEL_DIR"):
         pytest.skip("Opt in with KNOWVIA_TEST_MODEL_DIR after downloading MiniLM locally")
     local = Path(__file__).resolve().parents[1] / "data/models/all-MiniLM-L6-v2"
@@ -26,7 +26,8 @@ def test_enterprise_semantic_retrieval(tmp_path):
     chunks = chunk_document(extract_text(path, "application/pdf", path.name),
                             tokenizer=model.tokenizer, max_sequence_length=model.max_seq_length)
     assert len(chunks) == 5
-    store = VectorStore()
+    store = (VectorStore(request.getfixturevalue("database_schema"))
+             if os.getenv("KNOWVIA_TEST_DATABASE") == "isolated" else memory_store)
     store.replace_chunks(chunks)
     report = []
     for question, expected_page in QUESTIONS:

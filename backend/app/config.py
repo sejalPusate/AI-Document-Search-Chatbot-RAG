@@ -14,6 +14,8 @@ def _env_path() -> Path:
 class Settings(BaseSettings):
     """Application settings loaded from environment."""
 
+    database_url: SecretStr = SecretStr("")
+    database_ssl_root_cert: str = ""
     hf_token: SecretStr = SecretStr("")
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     openrouter_api_key: SecretStr = SecretStr("")

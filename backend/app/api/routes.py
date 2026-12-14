@@ -10,14 +10,14 @@ from app.config import settings
 from app.core.chunker import chunk_document
 from app.core.embeddings import _get_model
 from app.core.parser import extract_text
-from app.core.vector_store import vector_store
+from app.core.vector_store import StorageError, vector_store
 from app.models.schemas import AskRequest, AskResponse, UploadResponse
 
 router = APIRouter()
 
 
 def _process_upload(file_path: Path, content_type: str | None, filename: str) -> None:
-    """Sync pipeline: extract text -> chunk -> embed -> add to FAISS."""
+    """Sync pipeline: extract text -> chunk -> embed -> persist in PostgreSQL."""
     pages = extract_text(file_path, content_type, filename)
     model = _get_model()
     chunks = chunk_document(
@@ -30,7 +30,7 @@ def _process_upload(file_path: Path, content_type: str | None, filename: str) ->
 
 @router.post("/upload", response_model=UploadResponse)
 async def upload(file: UploadFile = File(...)) -> UploadResponse:
-    """Accept a PDF or TXT file, extract text, chunk, embed, and store in FAISS."""
+    """Accept a PDF or TXT file, extract text, chunk, embed, and store in PostgreSQL."""
     suffix = Path(file.filename or "").suffix.lower()
     if suffix not in (".pdf", ".txt"):
         raise HTTPException(
@@ -59,11 +59,10 @@ async def upload(file: UploadFile = File(...)) -> UploadResponse:
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
-    except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Indexing failed: {e!s}",
-        ) from e
+    except StorageError:
+        raise HTTPException(status_code=503, detail="Document storage unavailable.") from None
+    except Exception:
+        raise HTTPException(status_code=500, detail="Indexing failed.") from None
     finally:
         tmp_path.unlink(missing_ok=True)
 
@@ -72,14 +71,8 @@ async def upload(file: UploadFile = File(...)) -> UploadResponse:
 
 @router.post("/ask", response_model=AskResponse)
 async def ask(body: AskRequest) -> AskResponse:
-    """Retrieve relevant chunks, call HuggingFace Mistral 7B, return answer and sources."""
+    """Retrieve relevant chunks, generate an answer, return answer and sources."""
     from app.core.llm import LLMError, generate_answer, prepare_prompt
-
-    if vector_store.is_empty():
-        raise HTTPException(
-            status_code=400,
-            detail="No document indexed. Upload a PDF or TXT file first.",
-        )
 
     question = body.question.strip()
     if not question:
@@ -89,8 +82,12 @@ async def ask(body: AskRequest) -> AskResponse:
         sources = await asyncio.to_thread(vector_store.search, question, settings.top_k)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except StorageError:
+        raise HTTPException(status_code=503, detail="Document storage unavailable.") from None
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail="Semantic retrieval failed.") from exc
+    if not sources:
+        raise HTTPException(status_code=400, detail="No document indexed. Upload a PDF or TXT file first.")
     try:
         prompt = prepare_prompt(question, sources)
         source_texts = [chunk.content for chunk in prompt.chunks]
