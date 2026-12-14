@@ -15,13 +15,13 @@ from enterprise_fixture import write_policy_pdf
 
 
 @pytest.mark.live
-def test_live_synthetic_policy_rag(tmp_path, monkeypatch):
+def test_live_synthetic_policy_rag(tmp_path, monkeypatch, request):
     if os.getenv("KNOWVIA_APPROVE_LIVE_TEST") != "I_APPROVE_FREE_SYNTHETIC_TESTS":
         pytest.skip("Live inference needs explicit approval; no request was made")
     assert settings.llm_enabled, "Enable LLM only after approval"
     from app.core.llm import _configuration
     _configuration()  # Fail before uploading if free-only configuration is invalid.
-    monkeypatch.setattr(routes, "vector_store", VectorStore())
+    monkeypatch.setattr(routes, "vector_store", VectorStore(request.getfixturevalue("database_schema")))
     path = tmp_path / "synthetic_enterprise_policy.pdf"
     write_policy_pdf(path)
     cases = [

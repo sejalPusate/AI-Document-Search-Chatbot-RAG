@@ -13,16 +13,16 @@ Step 4.1 adds free-only OpenRouter generation; one synthetic live RAG run passed
 
 - Active application: `backend/app/main.py` (`app.main:app`).
 - Stack: Python, FastAPI, Uvicorn, Pydantic Settings, PyMuPDF, Sentence
-  Transformers (`all-MiniLM-L6-v2`), NumPy, in-memory FAISS, and a configurable Requests-based
+  Transformers (`all-MiniLM-L6-v2`), NumPy, Psycopg 3, PostgreSQL with pgvector, and a configurable Requests-based
   OpenRouter chat-completion client (live inference disabled by default).
 - Intended flow: PDF/TXT extraction -> overlapping token chunks -> local embeddings
-  -> normalized FAISS inner-product search -> retrieved context -> hosted LLM.
+  -> exact pgvector cosine search -> retrieved context -> hosted LLM.
 - API routes exist for upload, questions and health. Sources currently contain raw
   passages, not document/page citations.
-- No frontend, authentication, user isolation, persistent index, conversation
+- No frontend, authentication, user isolation, conversation
   history, or deployment pipeline is included.
-- One global in-memory index is shared per process; a new upload replaces the
-  previous document and a restart loses it. Multiple workers do not share state.
+- Step 5 stores one shared document in PostgreSQL. Each successful upload replaces
+  it atomically for every worker. The data survives backend restarts.
 - Retrieved passages and questions are sent to the external inference service.
   This is not a fully local or enterprise-ready data boundary.
 
@@ -34,10 +34,10 @@ page numbers. Chunk defaults are 200 content tokens and 50 overlap tokens, with
 special tokens included in each stored token_count. Oversized configurations are
 rejected against the embedding model's effective sequence limit. Empty, corrupted,
 unsupported and textless/scanned documents produce clear errors; no OCR is added.
-Metadata is retained in memory alongside FAISS vectors; `/ask` still returns text
+Metadata is stored with pgvector embeddings; `/ask` still returns text
 sources for API compatibility. Offline tests cover preparation and API integration
-with fake tokenizer/embeddings/LLM. Opt-in real MiniLM/FAISS tests also verify
-retrieval on five synthetic policy sections; the four-question hosted RAG fixture also passed on December 12, 2026.
+with fake tokenizer/embeddings/LLM. Opt-in MiniLM/pgvector tests verify
+retrieval on five synthetic policy sections; the December 12 hosted check predates the storage migration.
 
 Hugging Face live inference was blocked by billing. Generation now uses
 `liquid/lfm-3-1.7b:free` through OpenRouter, with paid models rejected,
@@ -62,7 +62,8 @@ backend/
     api/routes.py      Upload and question orchestration
     models/schemas.py  Request and response contracts
     models/documents.py Typed pages and chunks
-    core/              Parsing, chunking, embeddings, FAISS, LLM client
+    core/              Parsing, chunking, embeddings, pgvector, LLM client
+  migrations/          Versioned PostgreSQL SQL scripts
   requirements.txt     Active runtime dependencies
   requirements-dev.txt Test dependencies
   tests/               Synthetic preparation and mocked pipeline tests
@@ -75,6 +76,15 @@ AGENTS.md               Engineering and security rules
 Local environments, uploads and caches are ignored and may exist on disk. The
 archived code is not an alternative supported entrypoint. Do not run `main:app`
 from the backend directory.
+
+## PostgreSQL setup
+
+Follow [the database setup and verification guide](backend/README.md#step-5-postgresql-and-pgvector)
+before uploading. Set the private root `.env` Session pooler `DATABASE_URL` and
+install the database CA locally. Apply the migration once per new Supabase project.
+The backend stores document text, metadata and vectors in the private `knowvia`
+schema. Only the current document is retained. Previous in-memory data requires
+re-upload. The current API has no authentication, so keep it on a trusted network.
 
 ## Local setup (Windows PowerShell)
 

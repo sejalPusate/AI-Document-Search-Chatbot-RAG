@@ -1,4 +1,4 @@
-"""Deterministic vectors with real FAISS; no model downloads or LLM calls."""
+"""Deterministic vectors with a fake SQL boundary; no model downloads or LLM calls."""
 import importlib
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
@@ -6,8 +6,7 @@ from threading import Event
 import numpy as np
 import pytest
 
-from app.core import embeddings
-from app.core.vector_store import VectorStore, _normalize
+from app.core.vector_store import _normalize
 from app.models.documents import DocumentChunk
 
 store_module = importlib.import_module("app.core.vector_store")
@@ -22,10 +21,10 @@ def chunk(content="first", index=0):
 
 
 @pytest.fixture
-def store(monkeypatch):
+def store(monkeypatch, memory_store):
     monkeypatch.setattr(store_module, "get_embeddings", lambda texts: np.array([vector() for _ in texts]))
     monkeypatch.setattr(store_module, "get_embedding", lambda text: vector())
-    return VectorStore()
+    return memory_store
 
 
 def test_normalization():
@@ -70,10 +69,10 @@ def test_empty_store_does_not_embed(store, monkeypatch):
     assert store.search("query") == []
 
 
-@pytest.mark.parametrize("failure", ["exception", "count", "zero", "faiss"])
+@pytest.mark.parametrize("failure", ["exception", "count", "zero", "database"])
 def test_failed_replacement_preserves_index(store, monkeypatch, failure):
     store.replace_chunks([chunk("old")])
-    def fail(_):
+    def fail(*args):
         raise RuntimeError("simulated")
     if failure == "exception":
         monkeypatch.setattr(store_module, "get_embeddings", fail)
@@ -82,8 +81,7 @@ def test_failed_replacement_preserves_index(store, monkeypatch, failure):
     elif failure == "zero":
         monkeypatch.setattr(store_module, "get_embeddings", lambda _: np.zeros((1,384)))
     else:
-        import faiss
-        monkeypatch.setattr(faiss, "IndexFlatIP", fail)
+        monkeypatch.setattr(store, "_replace", fail)
     with pytest.raises((ValueError, RuntimeError)):
         store.replace_chunks([chunk("new")])
     assert store.search("query")[0].content == "old"
@@ -96,7 +94,7 @@ def test_empty_replacement_rejected(store):
     assert not store.is_empty()
 
 
-def test_reader_snapshot_survives_replacement(store, monkeypatch):
+def test_reader_sees_complete_snapshot_at_sql_query(store, monkeypatch):
     store.replace_chunks([chunk("old", 8)])
     entered, release = Event(), Event()
     def delayed_query(_):
@@ -112,7 +110,7 @@ def test_reader_snapshot_survives_replacement(store, monkeypatch):
         finally:
             release.set()
         result = future.result(timeout=5)
-    assert [(r.content, r.page_number) for r in result] == [("old", 9)]
+    assert [(r.content, r.page_number) for r in result] == [("new", 3), ("second", 4)]
     assert len(store.search("query")) == 2
 
 
@@ -143,12 +141,28 @@ def test_invalid_query_vectors(store, monkeypatch, bad):
         store.search("query")
 
 
-def test_faiss_count_mismatch_keeps_old_store(store, monkeypatch):
-    import faiss
-    from types import SimpleNamespace
+def test_mixed_filenames_rejected(store):
+    with pytest.raises(ValueError, match="filename"):
+        store.replace_chunks([chunk(), DocumentChunk("other", "other.txt", None, 1, 2)])
+    assert store.is_empty()
 
-    store.replace_chunks([chunk("old")])
-    monkeypatch.setattr(faiss, "IndexFlatIP", lambda _: SimpleNamespace(ntotal=0, add=lambda _: None))
-    with pytest.raises(ValueError, match="vector count"):
-        store.replace_chunks([chunk("new")])
-    assert store.search("query")[0].content == "old"
+
+def test_missing_database_url_fails_closed(monkeypatch):
+    from pydantic import SecretStr
+    monkeypatch.setattr(store_module.settings, "database_url", SecretStr(""))
+    monkeypatch.setattr(store_module.psycopg, "connect", lambda *a, **kw: pytest.fail("unexpected network"))
+    with pytest.raises(store_module.StorageError, match="not configured"):
+        store_module.VectorStore().is_empty()
+
+
+def test_connection_enforces_tls_and_redacts_errors(monkeypatch):
+    from pydantic import SecretStr
+    monkeypatch.setattr(store_module.settings, "database_url", SecretStr("synthetic"))
+    def broken(*args, **kwargs):
+        assert kwargs["sslmode"] == "verify-full"
+        assert kwargs["sslrootcert"] and kwargs["connect_timeout"] > 0
+        raise store_module.psycopg.OperationalError("private diagnostic")
+    monkeypatch.setattr(store_module.psycopg, "connect", broken)
+    with pytest.raises(store_module.StorageError) as caught:
+        store_module.VectorStore().is_empty()
+    assert "private" not in str(caught.value)
