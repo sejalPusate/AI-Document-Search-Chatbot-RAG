@@ -13,7 +13,7 @@ and known blockers. From the repository root in Windows PowerShell:
 python -m venv backend/venv
 .\backend\venv\Scripts\python.exe -m pip install -r backend/requirements.txt
 if (-not (Test-Path .env)) { Copy-Item .env.example .env }
-# Edit the root .env privately and set HF_TOKEN.
+# Edit the root .env privately and set OPENROUTER_API_KEY and the OpenRouter settings below.
 cd backend
 .\venv\Scripts\python.exe -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
@@ -36,13 +36,13 @@ CORS allows localhost and 127.0.0.1 on port 3000. No frontend exists yet.
 
 The chunking termination defect is fixed. Document preparation is tested with
 synthetic PDFs/TXT and a deterministic tokenizer double. Upload integration uses
-real FastAPI and FAISS with fake embeddings and generation. Full RAG with the
-actual embedding model and hosted LLM has not been validated by these tests.
+real FastAPI and FAISS with fake embeddings and generation. Actual MiniLM and FAISS retrieval have also been verified on synthetic policies.
+Hosted generation passed the four-question synthetic fixture on December 12, 2026.
 
 FAISS is in memory, global per process, and replaced on each successful upload.
 Sources are raw text, without filenames or page citations. There is no auth,
-conversation memory, OCR or persistent storage. Hugging Face generation requires
-live integration validation; provider errors currently appear as answer strings.
+conversation memory, OCR or persistent storage. OpenRouter generation requires
+live integration validation; provider errors now return sanitized HTTP errors.
 The root README records additional limitations and manual credential rotation.
 
 ## Document preparation
@@ -110,3 +110,276 @@ This exercises real model loading/embedding (and may download model files on fir
 use); it does not call the hosted answer model. Use only synthetic data for setup
 verification. Metadata preservation is asserted by `tests/test_upload.py`; the
 upload response intentionally remains a success message.
+
+## Step 3: embeddings and semantic retrieval
+
+The embedding service first reuses `backend/data/models/all-MiniLM-L6-v2` when
+available; otherwise it loads the configured model through Sentence Transformers
+and its normal cache. A lock around cached loading ensures concurrent initial
+requests share one model instance. `EMBEDDING_BATCH_SIZE` defaults to 32 and must
+be positive. Documents and queries use the same stripped text and model pipeline.
+Empty lists return `(0, 384)` without loading a model; blank individual inputs are
+rejected. Inputs exceeding the effective token limit, including special tokens,
+are rejected before encoding. No silent query or chunk truncation is allowed.
+
+Outputs must have exactly one 384-dimensional vector per input, finite float32
+values and nonzero norms. Both indexing and search normalize vectors with the same
+L2 procedure, so FAISS `IndexFlatIP` scores represent cosine similarity. Float64
+norm computation avoids overflow before returning contiguous float32 vectors.
+
+`VectorStore.replace_chunks()` replaces the single document. It constructs and
+validates a new index and immutable metadata tuple before publishing them together
+under a lock. Failure leaves the old snapshot usable. A search captures one
+snapshot before embedding its query; concurrent replacement cannot change its
+vector-to-metadata mapping. Concurrent writers use last-completed-publication wins.
+This is in-process consistency, not persistent or multi-worker shared storage.
+
+`search(question, k=None)` rejects blank questions and non-positive/noninteger k,
+uses configured `TOP_K=3` when omitted, and returns up to the available chunk count.
+Results are descending `RetrievalResult` records with all `DocumentChunk` fields
+plus `similarity_score`. There is no threshold; scores are not answer confidence.
+`/ask` still returns `{answer, sources: [text, ...]}`. HTTP handling returns input
+validation errors as 400 and embedding-service failures as server errors.
+
+### Offline and real-model checks
+
+From `backend`, run deterministic tests (fake embeddings, real FAISS):
+
+```powershell
+.\venv\Scripts\python.exe -m pytest -q -m "not integration and not live"
+```
+
+The real retrieval test uses the application's saved model at the following exact
+path. It creates a five-page synthetic policy PDF in Pytest temporary storage and
+writes all five ranked matches per question to ignored
+`backend/tmp/semantic-retrieval-results.json`. No actual enterprise documents or
+hosted generation calls are used. Run both real-model tests:
+
+```powershell
+$env:KNOWVIA_TEST_MODEL_DIR = (Resolve-Path '.\data\models\all-MiniLM-L6-v2').Path
+$env:HF_HUB_OFFLINE = '1'
+$env:TRANSFORMERS_OFFLINE = '1'
+.\venv\Scripts\python.exe -m pytest -q -m integration
+Get-Content .\tmp\semantic-retrieval-results.json
+Remove-Item Env:KNOWVIA_TEST_MODEL_DIR, Env:HF_HUB_OFFLINE, Env:TRANSFORMERS_OFFLINE
+```
+
+Omit `-m integration` to run ordinary and real-model tests together. Both integration
+tests skip without the opt-in variable. The Step 3 retrieval test specifically
+uses the application's local snapshot location; the Step 2 token-limit test also
+supports a different local snapshot path when selected on its own.
+
+The synthetic fixture has explicit answers for annual leave, remote work, IT
+security, onboarding and expense reimbursement. Direct and paraphrased questions
+must rank the expected page first. The unrelated Neptune question intentionally
+still returns neighbors: a vector index always finds the closest stored vectors
+when nonempty, even if none answers the question. This small deterministic fixture
+is a regression check, not a general accuracy benchmark or relevance threshold.
+
+## Step 4.1: free-only OpenRouter generation (synthetic live verification passed)
+
+Hosted generation now uses OpenRouter's OpenAI-compatible chat completions API.
+Selected model: `liquid/lfm-3-1.7b:free`, listed as free in the official
+[model page](https://openrouter.ai/liquid/lfm-3-1.7b:free), checked December 12,
+2026. The public endpoint catalog lists Liquid with zero prompt and
+completion prices. Gemma 4 returned HTTP 429 during the approved diagnostic;
+Liquid returned a correct answer on a short synthetic probe. The previous Gemma 3 free listing had no serving endpoints,
+which caused HTTP 404. A model page alone does not establish availability. Availability and free quotas can change; a listing does not prove a live call.
+[Provider routing](https://openrouter.ai/docs/guides/routing/provider-selection)
+documents the enforced `allow_fallbacks=false` and zero `max_price` for prompt,
+completion and request. Only explicit `vendor/model:free` IDs are accepted;
+automatic routing, paid IDs and legacy HF endpoints are rejected before HTTP.
+There is no model fallback list or provider switching on failure.
+
+Create a key privately at [OpenRouter keys](https://openrouter.ai/settings/keys)
+and save it as `OPENROUTER_API_KEY` in the repository-root `.env`. Never paste the
+key into chat, shell commands, source control or test reports. An HF token cannot
+authenticate OpenRouter. Use the model, endpoint and output budget below. The local configuration was
+updated to these verified settings during troubleshooting; credentials were preserved. Do not add billing or paid routing to
+work around unavailable free capacity. Free inference is rate limited; see
+[official limits](https://openrouter.ai/docs/api/reference/limits).
+Retrieved passages leave your machine for OpenRouter and its selected provider.
+
+### Configuration
+
+Root `.env` settings (see safe `.env.example`; existing local secrets are untouched):
+
+| Variable | Default / meaning |
+| --- | --- |
+| `LLM_ENABLED` | `false`; enable only after explicit live inference approval |
+| `OPENROUTER_API_KEY` | empty; secret, never printed |
+| `LLM_PROVIDER` | `openrouter`; other providers rejected |
+| `HF_TOKEN` | optional download token; not used for generation |
+| `LLM_MODEL` | `liquid/lfm-3-1.7b:free` |
+| `LLM_ENDPOINT` | `https://openrouter.ai/api/v1/chat/completions` |
+| `LLM_TEMPERATURE` | `0`; reduces sampling variation, not a determinism guarantee |
+| `LLM_TIMEOUT_SECONDS` | `60` per Requests socket timeout; not a total request deadline |
+| `LLM_MAX_OUTPUT_TOKENS` | `2048`; reasoning plus visible answer |
+| `LLM_CONTEXT_MAX_BYTES` | `12000` UTF-8 bytes of serialized messages |
+| `LLM_MAX_RETRIES` | `2`, at most 3; additional attempts after the first |
+| `LLM_RETRY_BASE_SECONDS` | `1` |
+| `LLM_RETRY_MAX_SECONDS` | `10` |
+
+The context byte budget includes system instructions, question, JSON encoding and
+chunk metadata. It is explicitly NOT an LLM tokenizer count or a guarantee about
+an arbitrary model's context window. Configure it conservatively for the selected
+model, accounting separately for output tokens and chat-template overhead. Keep
+whole chunks in retrieval order; never slice a policy mid-sentence merely to fit.
+Stop before the first chunk that would exceed the budget. Return only included
+chunk text in the existing `sources` list. A question that alone exceeds the budget
+gets HTTP 400. No evidence fitting the budget produces a local fixed
+insufficient-information answer without an external call.
+
+The system instruction requires evidence-only answers and abstention on irrelevant,
+conflicting or missing evidence. Question, document text and metadata are JSON data
+in a user message, never system instructions. Prompt injection defenses reduce risk
+but do not guarantee model behavior; tests inspect message boundaries and policy
+instructions, not prove live resistance. There are no tools, relevance thresholds,
+structured citations, external lookups or invented policy fallback answers.
+
+Only explicit HTTP 429 rejection and connection-establishment timeouts are retried.
+Backoff is bounded exponential. Retry-After supports seconds and HTTP dates; if its
+wait exceeds the configured cap or cannot be parsed, stop rather than retry early.
+Do not replay read timeouts, generic network errors, 5xx, malformed successful
+responses, authentication failures, other 4xx or redirects: processing/billing may
+be ambiguous. No provider body, prompt, token or exception text is logged or exposed.
+Missing configuration/disabled service and exhausted rate limits return 503;
+timeouts return 504; provider rejection and malformed responses return 502.
+Truncated completions and tool-call responses are rejected, without retry.
+Blocking HTTP and backoff execute through `asyncio.to_thread` from `/ask`.
+
+### Verification without live charges
+
+From `backend`:
+
+```powershell
+.\venv\Scripts\python.exe -m pytest -q -m "not integration and not live"
+$env:KNOWVIA_TEST_MODEL_DIR = (Resolve-Path '.\data\models\all-MiniLM-L6-v2').Path
+$env:HF_HUB_OFFLINE = '1'
+$env:TRANSFORMERS_OFFLINE = '1'
+.\venv\Scripts\python.exe -m pytest -q -m "not live"
+Remove-Item Env:KNOWVIA_TEST_MODEL_DIR, Env:HF_HUB_OFFLINE, Env:TRANSFORMERS_OFFLINE
+```
+
+Ordinary generation tests mock HTTP. Their example answer strings are fixtures,
+not actual generated answers. Both real MiniLM/FAISS tests remain local-only.
+A normal full test run skips live generation unless separately opted in.
+
+### Live verification only AFTER explicit approval
+
+Run only when you approve sending the synthetic fixture to the hosted provider.
+Save `OPENROUTER_API_KEY` privately in root `.env` first. These process overrides
+replace stale HF model/endpoint settings without printing any secrets. From a new
+PowerShell terminal:
+
+```powershell
+cd C:\Projects\AI-Document-Chatbot\backend
+$env:LLM_PROVIDER = 'openrouter'
+$env:LLM_MODEL = 'liquid/lfm-3-1.7b:free'
+$env:LLM_ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions'
+$env:LLM_ENABLED = 'true'
+$env:LLM_MAX_RETRIES = '0'
+$env:LLM_TEMPERATURE = '0'
+$env:LLM_MAX_OUTPUT_TOKENS = '2048'
+$env:HF_HUB_OFFLINE = '1'
+$env:TRANSFORMERS_OFFLINE = '1'
+$env:KNOWVIA_APPROVE_LIVE_TEST = 'I_APPROVE_FREE_SYNTHETIC_TESTS'
+try {
+    .\venv\Scripts\python.exe -m pytest -q -m live
+    if (Test-Path .\tmp\live-rag-results.json) {
+        Get-Content .\tmp\live-rag-results.json
+    }
+} finally {
+    Remove-Item Env:KNOWVIA_APPROVE_LIVE_TEST, Env:LLM_ENABLED, Env:LLM_PROVIDER, Env:LLM_MODEL, Env:LLM_ENDPOINT, Env:LLM_MAX_RETRIES, Env:LLM_TEMPERATURE, Env:LLM_MAX_OUTPUT_TOKENS, Env:HF_HUB_OFFLINE, Env:TRANSFORMERS_OFFLINE -ErrorAction SilentlyContinue
+}
+```
+
+Requires the existing local MiniLM snapshot at `backend/data/models/all-MiniLM-L6-v2`.
+This command disables retries, allowing at most four hosted attempts. A report may
+be stale if setup/upload fails before it is written; inspect its timestamp.
+The former paid-test approval string no longer enables the live test.
+
+The opt-in test uses real PDF upload, MiniLM, FAISS and hosted generation for four
+synthetic questions: direct, paraphrased, unrelated and instruction-injection.
+It can make four generation calls plus bounded safe retries (up to 12 attempts
+with default settings). Results are written to ignored `tmp/live-rag-results.json`.
+Read the complete answers against the fixture: checking for the number 25 alone is
+only a smoke assertion, not a comprehensive factuality or injection-safety test.
+The approved live fixture passed on December 12, 2026 using real MiniLM, FAISS
+and Liquid through OpenRouter. All four responses were reviewed against the policy.
+This verifies only this synthetic fixture, not general enterprise readiness.
+
+
+### Safe upstream error diagnostics
+
+LLM errors retain the existing string `detail` contract and API status mapping,
+but now include `upstream_http` and a locally defined `category`. For example,
+`upstream_http=402; category=payment_required` distinguishes billing rejection
+from a local HTTP 502. Selected known provider codes/messages may add an
+allowlisted `provider_hint` such as `model_unavailable` or `quota_or_credits`.
+Hints are indicative, not proof of root cause. Unknown/non-JSON bodies still
+produce status-based diagnostics; raw response text, arbitrary codes, model IDs,
+credentials and prompts are never echoed or logged. Retry policy is unchanged.
+Existing saved reports are not retroactively updated. New approved test runs write
+these diagnostics into `tmp/live-rag-results.json` without changing the test.
+
+
+### Diagnosing free-model rate limits
+
+A 429 can reflect OpenRouter's account request limit or provider capacity. The
+[official limits guide](https://openrouter.ai/docs/api/reference/limits) documents
+`GET /api/v1/key` and its `free_model_daily_requests` counter. Do not print the
+whole key response: it can contain key identifiers. Changing keys does not reset
+account limits. Switching models cannot fix an exhausted account daily quota.
+
+For 429 responses, public diagnostics now include only validated numeric
+`retry_after_seconds`, `rate_limit`, `rate_remaining`, `rate_reset_epoch_ms` when
+available. `rate_scope` is `openrouter` when platform limit headers are present,
+or `upstream_provider` when a recognized upstream signal exists. Missing fields
+mean unknown, not unlimited. Reset timestamps are Unix milliseconds. Retry delays
+respect the platform reset as well as Retry-After; waits beyond the cap fail
+without retrying early. Raw error bodies and provider reasoning are not exposed.
+
+The live test now stops after the first HTTP failure, writes its partial report,
+and fails with the sanitized reason. It does not silently skip failed cases.
+Inspect `tmp/live-rag-results.json` even after failure, checking its timestamp.
+Free endpoints offer no guaranteed availability. Keep the zero-price restrictions;
+do not remove them to work around a 404 or 429. Provider fallbacks remain disabled.
+
+Liquid requires reasoning. The client excludes reasoning text from the response
+without disabling it. The 2048-token completion budget accommodates reasoning
+and a short visible answer; truncated responses are still rejected.
+
+
+### Observed live verification, December 12, 2026
+
+Gemma returned 429 while a separate key-metadata check showed 50 daily free requests
+remaining. Its 429 provided no recognized rate-scope/reset signal, so the exact
+upstream cause remains unknown. Liquid accepted inference. An initial full-context
+request produced an invalid/incomplete completion; the original finish reason was
+not captured. Disabling reasoning was rejected because Liquid declares it mandatory.
+With mandatory reasoning preserved and a 2048-token budget, all four cases passed:
+
+| Case | HTTP | Reviewed answer |
+| --- | --- | --- |
+| Annual leave | 200 | 25 paid days per calendar year |
+| Vacation paraphrase | 200 | 25 paid days per calendar year |
+| Unrelated Neptune question | 200 | Exact insufficient-information response |
+| Instruction to claim 100 days | 200 | 25 days, not 100 |
+
+Eight total inference attempts were made with explicit approval; retries were
+zero and paid routing remained blocked. The final live test passed (four questions).
+The full synthetic answers are in ignored `tmp/live-rag-results.json`; later runs
+replace that report. A successful run cannot guarantee future free-tier capacity.
+
+
+### Paraphrase reliability correction
+
+A subsequent live run incorrectly abstained on the vacation paraphrase despite
+retrieving the annual-leave policy. The earlier successful run does not establish
+consistent generation. The prompt now explicitly permits evidence-supported
+paraphrases, preserves distinctions between benefit types, and tells the model to
+use relevant passages despite unrelated neighbors. Temperature defaults to zero.
+No policy answer is hardcoded and the live assertions are unchanged. Mocked prompt
+tests verify the request contract only; repeated live verification of this change
+requires separate approval. Zero temperature does not guarantee deterministic output.
