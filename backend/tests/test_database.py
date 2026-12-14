@@ -87,7 +87,7 @@ from app.main import app
 schema, phase = sys.argv[1:]
 assert schema.startswith('knowvia_test_')
 routes.vector_store = VectorStore(schema)
-llm.generate_answer = lambda question, chunks: 'mocked generation'
+llm.generate_from_prompt = lambda prompt: 'mocked generation [1]'
 with TestClient(app) as client:
     if phase == 'write':
         assert routes.vector_store.is_empty()
@@ -99,7 +99,9 @@ with TestClient(app) as client:
         response = client.post('/ask', json={'question': 'How many leave days?'})
         assert response.status_code == 200
         body = response.json()
-        assert set(body) == {'answer', 'sources'} and body['answer'] == 'mocked generation'
+        assert set(body) == {'answer', 'sources', 'citations', 'citation_status'}
+        assert body['answer'] == 'mocked generation [1]'
+        assert body['citations'][0]['excerpt'] == body['sources'][0]
         assert len(body['sources']) == 1 and '17' in body['sources'][0]
 """
     for phase in ("write", "read"):
@@ -124,7 +126,7 @@ def test_multiple_uploads_real_retrieval(database_schema, monkeypatch):
 
     store = VectorStore(database_schema)
     monkeypatch.setattr(routes, "vector_store", store)
-    monkeypatch.setattr(llm, "generate_answer", lambda question, chunks: "synthetic answer")
+    monkeypatch.setattr(llm, "generate_from_prompt", lambda prompt: "synthetic answer [1]")
     with TestClient(app) as client:
         def upload(name, content):
             return client.post("/upload", files={"file": (name, content, "text/plain")})
@@ -145,7 +147,10 @@ def test_multiple_uploads_real_retrieval(database_schema, monkeypatch):
         assert result.status_code == 200
         assert "authentication" in result.json()["sources"][0].lower()
         question["document_id"] = documents[1]["id"]
-        filtered = client.post("/ask", json=question).json()["sources"]
+        assert result.json()["citations"][0]["document_id"] == documents[0]["id"]
+        body = client.post("/ask", json=question).json()
+        assert body["citations"][0]["document_id"] == question["document_id"]
+        filtered = body["sources"]
         assert len(filtered) == 1 and "annual leave" in filtered[0].lower()
         assert client.delete(one).status_code == 204
         assert client.get(one).status_code == 404

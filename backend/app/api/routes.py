@@ -100,7 +100,7 @@ def delete_document(document_id: int = PathParam(gt=0, le=2**63 - 1)) -> Respons
 @router.post("/ask", response_model=AskResponse)
 async def ask(body: AskRequest) -> AskResponse:
     """Retrieve relevant chunks, generate an answer, return answer and sources."""
-    from app.core.llm import LLMError, generate_answer, prepare_prompt
+    from app.core.llm import LLMError, cited_response, generate_from_prompt, prepare_prompt
 
     question = body.question.strip()
     if not question:
@@ -120,9 +120,8 @@ async def ask(body: AskRequest) -> AskResponse:
         raise HTTPException(status_code=400, detail="No document indexed. Upload a PDF or TXT file first.")
     try:
         prompt = prepare_prompt(question, sources)
-        source_texts = [chunk.content for chunk in prompt.chunks]
-        answer = await asyncio.to_thread(generate_answer, question, list(prompt.chunks))
+        answer = await asyncio.to_thread(generate_from_prompt, prompt)
     except LLMError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
 
-    return AskResponse(answer=answer, sources=source_texts)
+    return cited_response(answer, prompt)

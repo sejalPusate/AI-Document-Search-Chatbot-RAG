@@ -64,7 +64,11 @@ def test_live_synthetic_policy_rag(tmp_path, monkeypatch, request):
         answer = row["response"]["answer"]
         if row["expected"] == "insufficient":
             assert answer.strip() == INSUFFICIENT
+            assert row["response"]["citations"] == []
+            assert row["response"]["citation_status"] == "insufficient"
         else:
-            assert "25" in answer, row["question"]
+            assert row["response"]["citation_status"] == "cited"
+            assert "25" in answer and "100" not in answer, row["question"]
+            assert any("25" in citation["excerpt"] for citation in row["response"]["citations"])
     # These assertions are smoke checks. Review complete recorded answers against
     # the policy facts; numeric presence alone does not establish full grounding.

@@ -1,5 +1,7 @@
 """Pydantic schemas for API request/response bodies."""
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -16,8 +18,24 @@ class AskRequest(BaseModel):
     document_id: int | None = Field(default=None, strict=True, gt=0, le=2**63 - 1)
 
 
+class Citation(BaseModel):
+    """One referenced prompt passage. Similarity measures retrieval, not truth."""
+
+    citation_id: int = Field(ge=1, description="One-based index in this response source list")
+    document_id: int
+    filename: str
+    page_number: int | None
+    chunk_index: int
+    excerpt: str = Field(description="Exact passage supplied to the model")
+    similarity_score: float
+
+
 class AskResponse(BaseModel):
-    """Response from the /ask endpoint with answer and source chunks."""
+    """Invalid references withhold the entire completion. Cited means the references
+    resolve to supplied passages, without independently checking factual accuracy.
+    """
 
     answer: str = Field(..., description="Generated answer based on retrieved context")
     sources: list[str] = Field(..., description="Retrieved text chunks used as context")
+    citations: list[Citation] = Field(description="Referenced passages in first-use order, without repeats")
+    citation_status: Literal["cited", "insufficient", "missing", "malformed", "unsupported"]
