@@ -1,0 +1,114 @@
+﻿import { useSyncExternalStore } from "react";
+import {
+  Library,
+  MessageSquare,
+  MessagesSquare,
+  Moon,
+  Plus,
+  Sun,
+  X,
+} from "lucide-react";
+import { Button } from "./ui/button";
+import { Mark } from "./brand";
+
+export interface HistoryItem {
+  id: number;
+  title: string;
+}
+
+function subscribe(callback: () => void) {
+  window.addEventListener("themechange", callback);
+  return () => window.removeEventListener("themechange", callback);
+}
+
+export function Sidebar({
+  items,
+  active,
+  select,
+  close,
+}: {
+  items: HistoryItem[];
+  active: number | null;
+  select: (id: number | null) => void;
+  close: () => void;
+}) {
+  const dark = useSyncExternalStore(
+    subscribe,
+    () => document.documentElement.dataset.theme === "dark",
+    () => false,
+  );
+  function theme(next: boolean) {
+    const name = next ? "dark" : "light";
+    document.documentElement.dataset.theme = name;
+    window.dispatchEvent(new Event("themechange"));
+    try {
+      localStorage.setItem("knowvia-theme", name);
+    } catch {
+      /* Session only. */
+    }
+  }
+
+  return (
+    <div className="sidebar">
+      <div className="wordmark">
+        <Mark />
+        Knowvia AI
+        <Button
+          size="icon"
+          variant="ghost"
+          className="ml-auto md:hidden"
+          aria-label="Close navigation"
+          onClick={close}
+        >
+          <X size={20} />
+        </Button>
+      </div>
+      <Button
+        onClick={() => select(null)}
+        className="new-chat"
+        aria-keyshortcuts="Control+K Meta+K"
+      >
+        <Plus size={18} />
+        New chat<kbd>Ctrl K</kbd>
+      </Button>
+      <nav aria-label="Workspace">
+        <div className="nav-item current" aria-current="page">
+          <MessagesSquare size={18} />
+          AI Assistant
+        </div>
+        <button className="nav-item text-muted-foreground" disabled>
+          <Library size={18} />
+          Knowledge Base<span className="soon">Soon</span>
+        </button>
+      </nav>
+      <h2>Recent chats</h2>
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {!items.length && (
+          <p className="empty-history">Your chats will appear here.</p>
+        )}
+        {items.map((item) => (
+          <button
+            key={item.id}
+            className="history"
+            aria-current={item.id === active}
+            onClick={() => select(item.id)}
+          >
+            <MessageSquare size={15} className="shrink-0" />
+            <span className="truncate">{item.title}</span>
+          </button>
+        ))}
+      </div>
+      <div className="theme-switch" role="group" aria-label="Color theme">
+        <button aria-pressed={!dark} onClick={() => theme(false)}>
+          <Sun size={16} />
+          Light
+        </button>
+        <button aria-pressed={dark} onClick={() => theme(true)}>
+          <Moon size={16} />
+          Dark
+        </button>
+      </div>
+    </div>
+  );
+}
+
