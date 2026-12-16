@@ -72,7 +72,9 @@ bytes, so renamed copies conflict and changed files with the same name can coexi
 Deleting a document permits re-upload. Cross-account document IDs return 404.
 
 Interactive API docs: http://127.0.0.1:8000/docs.
-The frontend proxies authentication only. No cross-origin browser access is granted.
+The same-origin proxy also forwards /api/upload, /api/documents,
+/api/documents/{id} and /api/ask. Send uploads with a Content-Length header.
+The 5 MiB file limit allows up to 64 KiB additional multipart overhead. No cross-origin browser access is granted.
 
 ## Step 5 PostgreSQL and pgvector
 

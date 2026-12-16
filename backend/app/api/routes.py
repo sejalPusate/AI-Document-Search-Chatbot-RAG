@@ -17,6 +17,7 @@ from app.models.documents import DocumentMetadata
 from app.models.schemas import AskRequest, AskResponse, UploadResponse
 
 router = APIRouter()
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 
 
 def user_store(user: Authenticated) -> VectorStore:
@@ -51,11 +52,17 @@ async def upload(response: Response, vector_store: Store, file: UploadFile = Fil
             detail="Only PDF and TXT files are allowed.",
         )
 
+    if file.size is not None and file.size > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "File exceeds the 5 MiB limit.")
     try:
-        content = await file.read()
+        content = await file.read(MAX_UPLOAD_BYTES + 1)
     except Exception as e:
         raise HTTPException(status_code=400, detail="Failed to read file.") from e
 
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "File exceeds the 5 MiB limit.")
+    if suffix == ".txt" and content.startswith(b"%PDF-"):
+        raise HTTPException(400, "Use the PDF extension for PDF documents.")
     if not content:
         raise HTTPException(status_code=400, detail="File is empty.")
 
@@ -131,6 +138,7 @@ async def ask(body: AskRequest, vector_store: Store) -> AskResponse:
         prompt = prepare_prompt(question, sources)
         answer = await asyncio.to_thread(generate_from_prompt, prompt)
     except LLMError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+        headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
+        raise HTTPException(status_code=exc.status_code, detail=str(exc), headers=headers) from None
 
     return cited_response(answer, prompt)

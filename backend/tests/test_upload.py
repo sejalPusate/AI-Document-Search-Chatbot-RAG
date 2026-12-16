@@ -139,3 +139,13 @@ def test_duplicate_bytes_skip_embedding(client, monkeypatch):
 def test_invalid_document_filter(client, bad):
     http, _ = client
     assert http.post("/ask", json={"question": "policy", "document_id": bad}).status_code == 422
+
+
+def test_file_size_boundary_and_type(client, monkeypatch):
+    http, store = client
+    monkeypatch.setattr(routes, "MAX_UPLOAD_BYTES", 12)
+    assert http.post("/upload", files={"file": ("a.txt", b"a" * 12)}).status_code == 200
+    assert http.post("/upload", files={"file": ("b.txt", b"b" * 13)}).status_code == 413
+    assert http.post("/upload", files={"file": ("c.txt", b"%PDF-1.7")}).status_code == 400
+    assert http.post("/upload", files={"file": ("b.txt", b"b" * (6 * 1024**2))}).status_code == 413
+    assert len(store.list_documents()) == 1
