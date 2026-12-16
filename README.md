@@ -17,7 +17,10 @@ Step 4.1 adds free-only OpenRouter generation; one synthetic live RAG run passed
   OpenRouter chat-completion client (live inference disabled by default).
 - Intended flow: PDF/TXT extraction -> overlapping token chunks -> local embeddings
   -> exact pgvector cosine search -> retrieved context -> hosted LLM.
-- Next.js uses real signup and login. Chat still uses sample responses.
+- Next.js connects to FastAPI through same-origin /api routes. Sign in, open
+  Knowledge Base and upload one PDF or UTF-8 TXT file at a time (up to 5 MiB).
+  Use Ask on a file to search that document or select All documents in chat.
+  Chat history lasts until refresh, sign-out or closing the tab.
 - FastAPI requires a session for uploads, document management and questions.
   Search and duplicate detection are scoped to the authenticated user.
   Answers include structured citations and source passages.
@@ -42,7 +45,7 @@ Hugging Face live inference was blocked by billing. Generation now uses
 zero-price routing limits and provider fallbacks disabled. Live generated answers were checked against the four synthetic policy cases;
 this does not establish general factuality or prompt-injection resistance. Generation failures return sanitized non-200 responses.
 Each upload commits atomically and preserves existing documents on failure.
-Readers use coherent snapshots. There is no upload-size limit, OCR or broad
+Readers use coherent snapshots. There is no OCR or broad
 retrieval-quality evaluation beyond the small synthetic fixture. `/health` checks API liveness,
 not model or provider readiness. See `backend/README.md` for Pytest commands.
 
@@ -66,7 +69,7 @@ backend/
   requirements-dev.txt Test dependencies
   tests/               Synthetic preparation and mocked pipeline tests
   README.md            Backend startup and API reference
-frontend/               Next.js login, signup and demo chat
+frontend/               Next.js authentication, document management and chat
 archive/legacy_backend/ Historical OpenAI/Supabase prototype; unsupported
 .env.example            Safe configuration template
 AGENTS.md               Engineering and security rules
@@ -143,6 +146,10 @@ Start the frontend from the repository root in another terminal.
 
 Open http://localhost:3000/signup. Use this exact hostname for local cookies
 and the configured request origin. Production requires HTTPS.
+Real generation requires LLM_ENABLED=true and a valid OPENROUTER_API_KEY in
+the private root .env. Only enable this for material approved for external
+processing. Questions, retrieved passages and metadata leave the backend.
+Uploads and document management work with generation disabled.
 
 See [backend instructions](backend/README.md) for API contracts and
 [engineering rules](AGENTS.md) before changing the implementation.
