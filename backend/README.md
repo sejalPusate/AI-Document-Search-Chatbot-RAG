@@ -21,6 +21,38 @@ cd backend
 Use `app.main:app`, not `main:app`. The local environment is ignored by Git and
 remains on disk. Python 3.11 is the existing environment baseline.
 
+## Authentication
+
+Set a private, random JWT_SECRET of at least 32 bytes in the root .env.
+For a new setup with an empty placeholder, generate it without printing it.
+Run from the repository root after installing dependencies.
+
+    .\backend\venv\Scripts\python.exe -c "from dotenv import dotenv_values, set_key; import secrets; assert not dotenv_values('.env').get('JWT_SECRET'); set_key('.env', 'JWT_SECRET', secrets.token_urlsafe(48))"
+
+Keep one signing key across workers. Defaults are ACCESS_TTL_SECONDS=900,
+REFRESH_TTL_SECONDS=604800 (absolute session lifetime) and
+FRONTEND_ORIGIN=http://localhost:3000. Next.js uses FASTAPI_ORIGIN=http://127.0.0.1:8000.
+Set this server-only value before building or starting Next.js if the backend moves.
+
+Use the same-origin /api/auth/* proxy. Send the configured Origin and
+X-Knowvia-Request: 1 on writes. Both cookies use Secure, HttpOnly,
+SameSite=Lax and host-only scope. Use HTTPS outside localhost.
+Signup and login accept email and password (12-128 characters).
+All successful auth responses except logout return only id and email.
+
+| Route | Result |
+| --- | --- |
+| POST /auth/signup | 201 and session cookies, 409 duplicate |
+| POST /auth/login | 200 and session cookies, 401 invalid, 429 after 10 attempts per normalized email per five minutes |
+| GET /auth/me | 200 for an active access JWT and database session, otherwise 401 |
+| POST /auth/refresh | 200 and replacement cookies, 401 for reused or expired tokens |
+| POST /auth/logout | 204, revoke this session and expire both cookies |
+
+The database stores Argon2id password hashes and only the current SHA-256
+digest per refresh session. Schedule cleanup of expired session rows in production.
+An administrator must verify ownership separately before assigning legacy rows.
+All document and RAG operations require an authenticated session.
+
 ## API contracts
 
 | Method | Route | Request | Response |
@@ -30,17 +62,17 @@ remains on disk. Python 3.11 is the existing environment baseline.
 | GET | `/documents` | Optional `limit` (1?100, default 50) and `offset` (default 0) | Array of metadata, highest ID first |
 | GET | `/documents/{id}` | Positive integer ID | Metadata or 404 |
 | DELETE | `/documents/{id}` | Positive integer ID | 204, empty body, or 404. Deletes only this document and its chunks. |
-| POST | `/ask` | `{"question":"Your question?"}` or `{"question":"Your question?","document_id":2}` | `{"answer":"...","sources":["passage", "..."]}`. Missing selected ID returns 404. Empty unfiltered knowledge base returns 400. |
+| POST | `/ask` | `{"question":"Your question?"}` or `{"question":"Your question?","document_id":2}` | `{"answer":"...","sources":["..."],"citations":[],"citation_status":"insufficient"}`. Missing selected ID returns 404. Empty unfiltered knowledge base returns 400. |
 
 Metadata contains `id`, `filename`, `indexed_at`, `content_hash` (SHA-256 hex),
 `file_size` in bytes and `file_type` (`pdf` or `txt`). No text or embeddings are
-included in management responses. Omit `document_id` or use null for global search.
+included in management responses. Omit `document_id` or use null to search all your documents.
 Invalid IDs and pagination bounds return 422. Duplicate detection compares original
 bytes, so renamed copies conflict and changed files with the same name can coexist.
-Deleting a document permits re-upload. All callers share the same knowledge base.
+Deleting a document permits re-upload. Cross-account document IDs return 404.
 
 Interactive API docs: http://127.0.0.1:8000/docs.
-CORS allows localhost and 127.0.0.1 on port 3000. No frontend exists yet.
+The frontend proxies authentication only. No cross-origin browser access is granted.
 
 ## Step 5 PostgreSQL and pgvector
 
@@ -53,27 +85,26 @@ CORS allows localhost and 127.0.0.1 on port 3000. No frontend exists yet.
    path. The connection enforces `verify-full` and a ten-second connect timeout.
 3. For a new Supabase project, review and run
    [001_document_storage.sql](migrations/001_document_storage.sql), followed by
-   [002_multi_document.sql](migrations/002_multi_document.sql), once in the
+   [002_multi_document.sql](migrations/002_multi_document.sql) and
+   [003_authentication.sql](migrations/003_authentication.sql), once in the
    Supabase SQL Editor as the backend owner. Requires the Supabase `extensions`
    schema, with pgvector installed there or available for installation. The script
    intentionally fails if the application schema already exists. Startup never
-   applies DDL. For an existing Step 5 installation, stop old writers and run only
-   002. It briefly locks the tables and retains the original row at ID 1. Its original
+   applies DDL. For an existing Step 5 installation, stop all old servers and run 002 then 003. Migration 002 briefly locks the tables and retains the original row at ID 1. Its original
    bytes were never stored, so its size and hash remain null and duplicate detection
    cannot compare uploads against it. File type is inferred from its extension.
    New IDs start at 2 and can have gaps. Do not run the Step 5 writer after upgrading.
 4. From `backend`, check the configured storage without printing the URI or text.
 
 ```powershell
-.\venv\Scripts\python.exe -c "from app.core.vector_store import vector_store; print('Database reachable. Empty:', vector_store.is_empty())"
+.\venv\Scripts\python.exe -c "from app.core.auth import database; from contextlib import ExitStack; stack=ExitStack(); db=stack.enter_context(database()); print(db.execute('SELECT 1').fetchone()); stack.close()"
 ```
 
 The private `knowvia` schema is outside the public Data API. Keep it unexposed.
 RLS is enabled with no public policies. The migration revokes schema and table
 access from PUBLIC, anon, authenticated and service_role. The owner accesses the
 tables through Psycopg. Protect the owner's credentials and never ship them in a
-client. Database permissions do not authenticate FastAPI callers. Anyone with API
-access can add, query or delete shared documents. Bind to localhost for development.
+client. FastAPI enforces ownership with parameterized queries. Bind to localhost for development.
 
 ### Isolated database verification
 
@@ -106,8 +137,7 @@ without it. No hosted inference is needed for these checks.
 
 ## Current limitations
 
-The persistent knowledge base is shared across workers and callers. There is no
-authentication, conversation memory, OCR or structured citation API. Questions
+Each user has a private document collection. There is no backend conversation memory or OCR. Questions
 and selected passages leave the backend when hosted generation is enabled.
 
 ## Document preparation
@@ -135,8 +165,7 @@ settings are rejected, not silently truncated. Decoded chunks are re-tokenized a
 windows shortened if necessary, with a progress check after overlap adjustment.
 The tokenizer and effective limit are obtained from the existing MiniLM model.
 
-Metadata remains attached through pgvector search. The existing `/ask` response stays
-`{answer, sources: [text, ...]}`; exposing structured citations is a later increment.
+Metadata remains attached through pgvector search and citation validation.
 
 ## Automated verification
 
@@ -162,20 +191,8 @@ That optional test uses real tokenization and embeddings in local-files-only mod
 it does not exercise the hosted LLM. Unit tests simulate token expansion during
 decode/re-encode and verify the effective limit, special-token budget and progress.
 
-A manual upload adds a persistent document. Use synthetic data in a development project.
-For a manual upload, start the backend as above, then from a second repository-root
-PowerShell terminal create a synthetic TXT file and upload it:
-
-```powershell
-New-Item -ItemType Directory -Force backend/tmp | Out-Null
-Set-Content -Encoding utf8 backend/tmp/preparation-smoke.txt 'Knowvia stores enterprise knowledge.'
-curl.exe -f -F "file=@backend/tmp/preparation-smoke.txt" http://127.0.0.1:8000/upload
-```
-
-This exercises real model loading/embedding (and may download model files on first
-use); it does not call the hosted answer model. Use only synthetic data for setup
-verification. Metadata preservation is asserted by `tests/test_upload.py`; the
-upload response intentionally remains a success message.
+Use the isolated test_two_user_ownership check for authenticated synthetic
+uploads without modifying active knowledge or calling a hosted model.
 
 ## Step 3: embeddings and semantic retrieval
 
@@ -206,7 +223,7 @@ Database failures return a sanitized 503. Health remains a liveness check only.
 uses configured `TOP_K=3` when omitted, and returns up to the available chunk count.
 Results are descending `RetrievalResult` records with all `DocumentChunk` fields
 plus `similarity_score`. There is no threshold; scores are not answer confidence.
-`/ask` still returns `{answer, sources: [text, ...]}`. HTTP handling returns input
+The answer includes structured citations and source passages. HTTP handling returns input
 validation errors as 400 and embedding-service failures as server errors.
 
 ### Offline and real-model checks

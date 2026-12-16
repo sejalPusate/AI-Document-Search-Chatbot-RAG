@@ -5,6 +5,7 @@ from threading import Event
 
 import numpy as np
 import pytest
+from conftest import TEST_OWNER
 
 from app.core.vector_store import _normalize
 from app.models.documents import DocumentChunk
@@ -156,7 +157,7 @@ def test_missing_database_url_fails_closed(monkeypatch):
     monkeypatch.setattr(store_module.settings, "database_url", SecretStr(""))
     monkeypatch.setattr(store_module.psycopg, "connect", lambda *a, **kw: pytest.fail("unexpected network"))
     with pytest.raises(store_module.StorageError, match="not configured"):
-        store_module.VectorStore().is_empty()
+        store_module.VectorStore(TEST_OWNER).is_empty()
 
 
 def test_connection_enforces_tls_and_redacts_errors(monkeypatch):
@@ -168,5 +169,5 @@ def test_connection_enforces_tls_and_redacts_errors(monkeypatch):
         raise store_module.psycopg.OperationalError("private diagnostic")
     monkeypatch.setattr(store_module.psycopg, "connect", broken)
     with pytest.raises(store_module.StorageError) as caught:
-        store_module.VectorStore().is_empty()
+        store_module.VectorStore(TEST_OWNER).is_empty()
     assert "private" not in str(caught.value)

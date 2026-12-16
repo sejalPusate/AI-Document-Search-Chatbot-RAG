@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 import pytest
+from conftest import TEST_OWNER
 from fastapi.testclient import TestClient
 
 from app.config import settings
@@ -21,7 +22,8 @@ def test_live_synthetic_policy_rag(tmp_path, monkeypatch, request):
     assert settings.llm_enabled, "Enable LLM only after approval"
     from app.core.llm import _configuration
     _configuration()  # Fail before uploading if free-only configuration is invalid.
-    monkeypatch.setattr(routes, "vector_store", VectorStore(request.getfixturevalue("database_schema")))
+    store = VectorStore(TEST_OWNER, request.getfixturevalue("database_schema"))
+    monkeypatch.setitem(app.dependency_overrides, routes.user_store, lambda: store)
     path = tmp_path / "synthetic_enterprise_policy.pdf"
     write_policy_pdf(path)
     cases = [

@@ -3,7 +3,9 @@
 from datetime import datetime, timezone
 import os
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
+
+TEST_OWNER = UUID(int=1)
 
 import pytest
 from pgvector import Vector
@@ -113,6 +115,10 @@ def database_schema(request):
             """).format(sql.Identifier(name)), (Vector([1.] * 384).to_text(),))
         upgrade = (Path(__file__).resolve().parents[1] / "migrations/002_multi_document.sql").read_text()
         db.execute(upgrade.split("BEGIN;", 1)[1].split("COMMIT;", 1)[0].replace("knowvia", name))
+        auth = (Path(__file__).resolve().parents[1] / "migrations/003_authentication.sql").read_text()
+        db.execute(auth.split("BEGIN;", 1)[1].split("COMMIT;", 1)[0].replace("knowvia", name))
+        db.execute(sql.SQL("INSERT INTO {}.users(id,email,password_hash) VALUES (%s,%s,%s)").format(
+            sql.Identifier(name)), (TEST_OWNER, "tester@example.org", "$argon2id$disabled"))
     try:
         yield name
     finally:

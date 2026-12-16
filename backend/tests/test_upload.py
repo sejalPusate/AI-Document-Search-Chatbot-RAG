@@ -19,7 +19,7 @@ from test_parser import pdf_bytes
 def client(monkeypatch, tokenizer, memory_store):
     module = importlib.import_module("app.core.vector_store")
     store = memory_store
-    monkeypatch.setattr(routes, "vector_store", store)
+    monkeypatch.setitem(app.dependency_overrides, routes.user_store, lambda: store)
     monkeypatch.setattr(routes, "_get_model", lambda: SimpleNamespace(tokenizer=tokenizer, max_seq_length=256))
     monkeypatch.setattr(module, "get_embeddings", lambda texts: np.array([[1., i + 1.] + [0.] * 382 for i in range(len(texts))]))
     monkeypatch.setattr(module, "get_embedding", lambda text: np.array([1., 1.] + [0.] * 382))
