@@ -63,16 +63,24 @@ button:enabled {
   outline: 2px solid var(--ring);
   outline-offset: 2px;
 }
+/* Keep the document stationary while the conversation or library scrolls. */
+html:has(.shell),
+body:has(.shell) {
+  overflow: clip;
+}
 .shell {
+  position: fixed;
+  inset: 0;
   display: flex;
   height: 100dvh;
-  overflow: hidden;
+  overflow: clip;
 }
 main {
   display: flex;
   flex: 1;
   flex-direction: column;
   min-width: 0;
+  min-height: 0;
 }
 header {
   min-height: 68px;
@@ -89,30 +97,10 @@ header {
   background: var(--strong);
   margin: 0 17px 0 10px;
 }
-.demo,
-.soon,
 kbd {
   display: inline-flex;
   align-items: center;
   margin-left: auto;
-}
-.demo {
-  gap: 8px;
-  border-radius: 24px;
-  font-size: 12px;
-  padding: 5px 11px;
-  background: var(--card);
-  border: 1px solid var(--border);
-}
-.demo span {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--gold);
-  box-shadow: 0 0 0 1px #91650030;
-}
-.demo:hover {
-  border-color: var(--ring);
 }
 dialog {
   color: inherit;
@@ -182,13 +170,6 @@ kbd {
   font-weight: 580;
   margin-bottom: 4px;
 }
-.soon {
-  border: 1px solid var(--strong);
-  font-weight: 450;
-  font-size: 11px;
-  padding: 1px 6px;
-  border-radius: 6px;
-}
 .sidebar h2 {
   font-weight: 550;
   font-size: 13px;
@@ -237,10 +218,12 @@ kbd {
 }
 .column {
   margin: 0 auto;
-  width: min(740px, calc(100% - 64px));
+  width: min(680px, calc(100% - 64px));
 }
 .landing,
 .feed {
+  min-height: 0;
+  overscroll-behavior-y: contain;
   flex: 1;
   overflow-y: auto;
 }
@@ -281,7 +264,7 @@ kbd {
   text-wrap: balance;
 }
 .composer {
-  padding: 19px 15px 13px 20px;
+  padding: 14px 13px 10px 16px;
   border: 1px solid var(--strong);
   border-radius: 19px;
   background: var(--card);
@@ -296,7 +279,7 @@ textarea {
   resize: none;
   width: 100%;
   font-size: 16px;
-  min-height: 51px;
+  min-height: 36px;
   max-height: 20dvh;
   field-sizing: content;
   outline: none !important;
@@ -342,7 +325,7 @@ textarea::placeholder {
   border-radius: 9px;
 }
 footer {
-  padding: 16px 16px 21px;
+  padding: 12px 16px 16px;
   color: var(--secondary);
   font-size: 12px;
   text-align: center;
@@ -408,7 +391,7 @@ button.ref:hover {
     padding-inline: 10px;
   }
   .column {
-    width: calc(100% - 40px);
+    width: min(680px, calc(100% - 40px));
   }
   .suggestion {
     padding: 9px;
@@ -425,7 +408,7 @@ button.ref:hover {
     margin: 0 12px 0 6px;
   }
   .column {
-    width: calc(100% - 32px);
+    width: min(680px, calc(100% - 32px));
   }
   .landing {
     padding: 18px 0;
@@ -442,7 +425,7 @@ button.ref:hover {
     padding: 14px 12px 11px 15px;
   }
   textarea {
-    min-height: 47px;
+    min-height: 34px;
   }
   .suggestions {
     margin-top: 16px;
@@ -480,5 +463,68 @@ button.ref:hover {
   }
   .suggestions {
     margin-top: 16px;
+  }
+}
+
+.library {
+  flex: 1;
+  overflow-y: auto;
+  padding: clamp(20px, 4vw, 56px);
+}
+.dropzone {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  border: 1.5px dashed var(--strong);
+  background: var(--sidebar);
+  padding: 32px 16px;
+  border-radius: 16px;
+}
+.dropzone svg {
+  background: var(--gold);
+  color: var(--charcoal);
+  width: 44px;
+  height: 44px;
+  padding: 10px;
+  border-radius: 12px;
+}
+.dropzone small {
+  color: var(--secondary);
+}
+.dropzone:hover,
+.dropzone[data-drag="true"] {
+  border-color: var(--ring);
+}
+.file-row {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  padding: 16px;
+}
+.file-row + .file-row {
+  border-top: 1px solid var(--border);
+}
+.notice {
+  color: var(--foreground);
+  font-size: 14px;
+  padding: 12px;
+  background: var(--tint);
+  border-radius: 10px;
+}
+.nav-item:hover {
+  background: var(--muted);
+}
+@media (max-width: 520px) {
+  .file-row {
+    gap: 6px;
+    padding: 12px 8px;
+  }
+  .file-row > svg {
+    display: none;
+  }
+  .library {
+    padding: 18px 14px;
   }
 }

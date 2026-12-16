@@ -16,7 +16,9 @@ import { Mark } from "./brand";
 export interface Turn {
   question: string;
   response?: AskResponse;
-  failed?: boolean;
+  failed?: string;
+  limited?: boolean;
+  documentId?: number;
 }
 
 export function UserMessage({ question }: { question: string }) {
@@ -77,8 +79,7 @@ function Answer({ response }: { response: AskResponse }) {
         "The response referenced a source outside the supplied evidence.",
       malformed:
         "The response was withheld because its citations were incorrectly formatted.",
-      insufficient:
-        "The demo documents don’t contain enough information. Try asking about leave, remote work, expenses or security.",
+      insufficient: response.answer,
     };
     return (
       <p className="flex items-start gap-2">
@@ -177,24 +178,30 @@ function Answer({ response }: { response: AskResponse }) {
 export function AssistantMessage({
   turn,
   retry,
+  retryNow,
+  waiting,
 }: {
   turn: Turn;
   retry: () => void;
+  retryNow?: () => void;
+  waiting: boolean;
 }) {
   return (
     <article className="assistant">
       <div className="mb-3 flex items-center gap-2 text-sm font-semibold">
         <Mark size={26} /> Knowvia AI
-        <span className="text-xs font-normal text-muted-foreground">
-          Demo response
-        </span>
       </div>
       {turn.failed ? (
         <div role="alert">
-          Couldn’t generate a demo response.{" "}
-          <Button size="sm" variant="outline" onClick={retry}>
+          {turn.failed}{" "}
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={retryNow ?? retry}
+            disabled={!!retryNow && waiting}
+          >
             <RotateCcw size={14} />
-            Edit question
+            {retryNow ? "Try again" : "Edit question"}
           </Button>
         </div>
       ) : turn.response ? (
@@ -205,7 +212,7 @@ export function AssistantMessage({
           className="flex items-center gap-2 text-sm text-muted-foreground"
         >
           <LoaderCircle className="motion-safe:animate-spin" size={16} />
-          Checking demo documents…
+          Searching your documents…
         </p>
       )}
     </article>
