@@ -14,6 +14,10 @@ def _env_path() -> Path:
 class Settings(BaseSettings):
     """Application settings loaded from environment."""
 
+    jwt_secret: SecretStr = SecretStr("")
+    access_ttl_seconds: int = Field(default=900, ge=1, le=3600)
+    refresh_ttl_seconds: int = Field(default=604800, ge=60, le=2592000)
+    frontend_origin: str = "http://localhost:3000"
     database_url: SecretStr = SecretStr("")
     database_ssl_root_cert: str = ""
     hf_token: SecretStr = SecretStr("")

@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 from typing import Iterator
+from uuid import UUID
 
 import numpy as np
 import psycopg
@@ -52,40 +53,41 @@ def _normalize(values: np.ndarray) -> np.ndarray:
 class VectorStore:
     """Only the backend can access this private schema. Tests inject their own schema."""
 
-    def __init__(self, schema: str = "knowvia") -> None:
+    def __init__(self, user_id: UUID, schema: str = "knowvia") -> None:
+        self.user_id = user_id
         self.documents = sql.Identifier(schema, "documents")
         self.chunks = sql.Identifier(schema, "document_chunks")
 
     def is_empty(self) -> bool:
         with connection() as db:
-            return db.execute(sql.SQL("SELECT NOT EXISTS (SELECT FROM {})").format(
-                self.chunks)).fetchone()[0]
+            return db.execute(sql.SQL("SELECT NOT EXISTS (SELECT FROM {} WHERE user_id=%s)").format(
+                self.documents), (self.user_id,)).fetchone()[0]
 
     def list_documents(self, limit: int = 50, offset: int = 0) -> list[DocumentMetadata]:
         with connection() as db:
             rows = db.execute(sql.SQL("""
                 SELECT id, filename, indexed_at, content_hash, file_size, file_type
-                FROM {} ORDER BY id DESC LIMIT %s OFFSET %s
-            """).format(self.documents), (limit, offset)).fetchall()
+                FROM {} WHERE user_id=%s ORDER BY id DESC LIMIT %s OFFSET %s
+            """).format(self.documents), (self.user_id, limit, offset)).fetchall()
         return [DocumentMetadata(*row) for row in rows]
 
     def get_document(self, document_id: int) -> DocumentMetadata | None:
         with connection() as db:
             row = db.execute(sql.SQL("""
                 SELECT id, filename, indexed_at, content_hash, file_size, file_type
-                FROM {} WHERE id = %s
-            """).format(self.documents), (document_id,)).fetchone()
+                FROM {} WHERE user_id=%s AND id = %s
+            """).format(self.documents), (self.user_id, document_id)).fetchone()
         return DocumentMetadata(*row) if row else None
 
     def delete_document(self, document_id: int) -> bool:
         with connection() as db:
-            return db.execute(sql.SQL("DELETE FROM {} WHERE id = %s").format(
-                self.documents), (document_id,)).rowcount == 1
+            return db.execute(sql.SQL("DELETE FROM {} WHERE user_id=%s AND id = %s").format(
+                self.documents), (self.user_id, document_id)).rowcount == 1
 
     def _exists(self, digest: str) -> bool:
         with connection() as db:
-            return db.execute(sql.SQL("SELECT 1 FROM {} WHERE content_hash = %s").format(
-                self.documents), (digest,)).fetchone() is not None
+            return db.execute(sql.SQL("SELECT 1 FROM {} WHERE user_id=%s AND content_hash = %s").format(
+                self.documents), (self.user_id, digest)).fetchone() is not None
 
     def ingest(self, chunks: list[DocumentChunk], content: bytes) -> int:
         """Skip known duplicates before embedding. The unique index resolves races."""
@@ -107,10 +109,10 @@ class VectorStore:
     def _insert(self, filename: str, digest: str, size: int, rows: list[tuple]) -> int:
         with connection() as db, db.cursor() as cur:
             cur.execute(sql.SQL("""
-                INSERT INTO {} (filename, content_hash, file_size, file_type)
-                VALUES (%s, %s, %s, %s)
-                ON CONFLICT (content_hash) DO NOTHING RETURNING id
-            """).format(self.documents), (filename, digest, size, Path(filename).suffix[1:].lower()))
+                INSERT INTO {} (user_id, filename, content_hash, file_size, file_type)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (user_id, content_hash) DO NOTHING RETURNING id
+            """).format(self.documents), (self.user_id, filename, digest, size, Path(filename).suffix[1:].lower()))
             inserted = cur.fetchone()
             if not inserted:
                 raise DuplicateDocument
@@ -145,12 +147,9 @@ class VectorStore:
             SELECT c.content, d.filename, c.page_number, c.chunk_index, c.token_count,
                    1 - (c.embedding OPERATOR(extensions.<=>) %s::extensions.vector) AS score, d.id
             FROM {} AS c JOIN {} AS d ON d.id = c.document_id
-            WHERE (%s::bigint IS NULL OR d.id = %s::bigint)
+            WHERE d.user_id=%s AND (%s::bigint IS NULL OR d.id = %s::bigint)
             ORDER BY score DESC, d.id, c.chunk_index LIMIT %s
         """).format(self.chunks, self.documents)
         with connection() as db:
-            rows = db.execute(statement, (vector, document_id, document_id, k)).fetchall()
+            rows = db.execute(statement, (vector, self.user_id, document_id, document_id, k)).fetchall()
         return [RetrievalResult(*row) for row in rows]
-
-
-vector_store = VectorStore()

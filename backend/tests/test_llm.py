@@ -196,7 +196,7 @@ def test_invalid_json(chunk, monkeypatch):
 
 
 def test_api_uses_only_budgeted_sources(chunk, monkeypatch):
-    monkeypatch.setattr(routes, "vector_store", Mock(is_empty=lambda:False, search=lambda *args:[chunk,chunk]))
+    monkeypatch.setitem(app.dependency_overrides, routes.user_store, lambda: Mock(is_empty=lambda:False, search=lambda *args:[chunk,chunk]))
     monkeypatch.setattr(settings, "llm_context_max_bytes", llm.prompt_size(llm.prepare_prompt("leave?", [chunk]).messages))
     monkeypatch.setattr(llm.requests, "post", Mock(return_value=response()))
     with TestClient(app) as client:
@@ -213,7 +213,7 @@ def test_api_uses_only_budgeted_sources(chunk, monkeypatch):
 
 @pytest.mark.parametrize("status,expected", [(401,502),(403,502),(429,503),(500,502)])
 def test_api_errors_are_not_success_answers(chunk, monkeypatch, status, expected):
-    monkeypatch.setattr(routes, "vector_store", Mock(is_empty=lambda:False, search=lambda *args:[chunk]))
+    monkeypatch.setitem(app.dependency_overrides, routes.user_store, lambda: Mock(is_empty=lambda:False, search=lambda *args:[chunk]))
     monkeypatch.setattr(llm.requests, "post", Mock(return_value=response(status)))
     with TestClient(app) as client:
         result = client.post("/ask", json={"question":"leave?"})
@@ -228,12 +228,12 @@ def test_generation_runs_off_event_loop(chunk, monkeypatch):
 
     main_thread = threading.get_ident()
     seen = []
-    monkeypatch.setattr(routes, "vector_store", Mock(is_empty=lambda:False, search=lambda *args:[chunk]))
+    monkeypatch.setitem(app.dependency_overrides, routes.user_store, lambda: Mock(is_empty=lambda:False, search=lambda *args:[chunk]))
     def generate(*args):
         seen.append(threading.get_ident())
         return "Mocked answer [1]"
     monkeypatch.setattr(llm, "generate_from_prompt", generate)
-    result = asyncio.run(routes.ask(AskRequest(question="leave?")))
+    result = asyncio.run(routes.ask(AskRequest(question="leave?"), app.dependency_overrides[routes.user_store]()))
     assert result.answer == "Mocked answer [1]"
     assert seen and seen[0] != main_thread
 
@@ -315,7 +315,7 @@ def test_non_json_provider_error_still_has_status():
 
 
 def test_api_preserves_detail_string_with_upstream_diagnostic(chunk, monkeypatch):
-    monkeypatch.setattr(routes, "vector_store", Mock(is_empty=lambda:False, search=lambda *args:[chunk]))
+    monkeypatch.setitem(app.dependency_overrides, routes.user_store, lambda: Mock(is_empty=lambda:False, search=lambda *args:[chunk]))
     monkeypatch.setattr(llm.requests, "post", Mock(return_value=response(402)))
     with TestClient(app) as client:
         result = client.post("/ask", json={"question":"leave?"})
@@ -527,7 +527,7 @@ def test_invalid_citations_withhold_entire_completion(chunk, answer, reason):
 
 def test_api_rejects_reference_to_excluded_context(chunk, monkeypatch):
     excluded = RetrievalResult("Excluded text", "secret.txt", None, 0, 3, 0.7, 9)
-    monkeypatch.setattr(routes, "vector_store", Mock(search=Mock(return_value=[chunk, excluded])))
+    monkeypatch.setitem(app.dependency_overrides, routes.user_store, lambda: Mock(search=Mock(return_value=[chunk, excluded])))
     budget = llm.prompt_size(llm.prepare_prompt("Policy?", [chunk]).messages)
     monkeypatch.setattr(settings, "llm_context_max_bytes", budget)
     post = Mock(return_value=response(body={"choices": [
@@ -548,7 +548,7 @@ def test_api_rejects_reference_to_excluded_context(chunk, monkeypatch):
 
 @pytest.mark.parametrize("fits", [True, False])
 def test_api_insufficient_never_attaches_citations(chunk, monkeypatch, fits):
-    monkeypatch.setattr(routes, "vector_store", Mock(search=Mock(return_value=[chunk])))
+    monkeypatch.setitem(app.dependency_overrides, routes.user_store, lambda: Mock(search=Mock(return_value=[chunk])))
     budget = llm.prompt_size(llm.prepare_prompt("Policy?", [chunk]).messages)
     monkeypatch.setattr(settings, "llm_context_max_bytes", budget if fits else budget - 1)
     post = Mock(return_value=response(body={"choices": [

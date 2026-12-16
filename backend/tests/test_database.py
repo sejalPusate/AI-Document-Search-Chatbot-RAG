@@ -7,6 +7,7 @@ import sys
 
 import numpy as np
 import pytest
+from conftest import TEST_OWNER
 from concurrent.futures import ThreadPoolExecutor
 
 from app.core.vector_store import DuplicateDocument, StorageError, VectorStore
@@ -17,7 +18,7 @@ storage = importlib.import_module("app.core.vector_store")
 
 
 def test_postgres_cosine_rollback_and_cascade(database_schema, monkeypatch):
-    store = VectorStore(database_schema)
+    store = VectorStore(TEST_OWNER, database_schema)
     assert store.is_empty()
     vectors = np.zeros((4, 384), dtype=np.float32)
     vectors[:, :2] = [[-1, 0], [3, 4], [10, 0], [1, 0]]
@@ -26,7 +27,7 @@ def test_postgres_cosine_rollback_and_cascade(database_schema, monkeypatch):
     records = [DocumentChunk("Synthetic ' text " + str(i), "test's.pdf", i + 1, i, 7)
                for i in range(4)]
     first = store.ingest(records, b"first")
-    reader = VectorStore(database_schema)
+    reader = VectorStore(TEST_OWNER, database_schema)
     matches = reader.search("synthetic", 10)
     assert [r.chunk_index for r in matches] == [2, 3, 1, 0]
     assert [r.similarity_score for r in matches] == pytest.approx([1, 1, .6, -1])
@@ -53,11 +54,15 @@ def test_postgres_cosine_rollback_and_cascade(database_schema, monkeypatch):
 
 @pytest.mark.parametrize("database_schema", ["legacy"], indirect=True)
 def test_upgrade_and_concurrent_unique_hash(database_schema, monkeypatch):
-    store = VectorStore(database_schema)
-    old = store.get_document(1)
-    assert old.file_type == "pdf" and old.content_hash is None and old.file_size is None
+    store = VectorStore(TEST_OWNER, database_schema)
+    assert store.get_document(1) is None
+    with storage.connection() as db:
+        row = db.execute(storage.sql.SQL(
+            "SELECT file_type,content_hash,file_size,user_id FROM {} WHERE id=1"
+        ).format(store.documents)).fetchone()
+        assert row == ("pdf", None, None, None)
     monkeypatch.setattr(storage, "get_embedding", lambda _: np.ones(384))
-    assert store.search("old", document_id=1)[0].content == "legacy synthetic"
+    assert store.search("old", document_id=1) == []
     monkeypatch.setattr(storage, "get_embeddings", lambda _: np.ones((1, 384)))
     # Force both writers past the pre-check to exercise the database constraint.
     monkeypatch.setattr(store, "_exists", lambda _: False)
@@ -69,7 +74,7 @@ def test_upgrade_and_concurrent_unique_hash(database_schema, monkeypatch):
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(upload, ["a.txt", "b.txt"]))
     assert results.count(None) == 1
-    assert len(store.list_documents()) == 2 and store.get_document(1) == old
+    assert len(store.list_documents()) == 1 and store.get_document(1) is None
 
 
 @pytest.mark.integration
@@ -86,11 +91,13 @@ from app.core.vector_store import VectorStore
 from app.main import app
 schema, phase = sys.argv[1:]
 assert schema.startswith('knowvia_test_')
-routes.vector_store = VectorStore(schema)
+from uuid import UUID
+store = VectorStore(UUID(int=1), schema)
+app.dependency_overrides[routes.user_store] = lambda: store
 llm.generate_from_prompt = lambda prompt: 'mocked generation [1]'
 with TestClient(app) as client:
     if phase == 'write':
-        assert routes.vector_store.is_empty()
+        assert store.is_empty()
         response = client.post('/upload', files={'file': ('synthetic.txt', b'Synthetic leave entitlement is 17 days.')})
         assert response.status_code == 200
         assert response.json() == {'message': 'Document indexed successfully'}
@@ -124,8 +131,8 @@ def test_multiple_uploads_real_retrieval(database_schema, monkeypatch):
     from app.core import llm
     from app.main import app
 
-    store = VectorStore(database_schema)
-    monkeypatch.setattr(routes, "vector_store", store)
+    store = VectorStore(TEST_OWNER, database_schema)
+    monkeypatch.setitem(app.dependency_overrides, routes.user_store, lambda: store)
     monkeypatch.setattr(llm, "generate_from_prompt", lambda prompt: "synthetic answer [1]")
     with TestClient(app) as client:
         def upload(name, content):

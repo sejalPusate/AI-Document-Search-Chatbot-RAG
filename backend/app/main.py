@@ -3,7 +3,12 @@
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from app.api import auth
+from app.config import settings
+from app.core.vector_store import StorageError
 
 from app.api import router as api_router
 
@@ -21,14 +26,33 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+@app.middleware("http")
+async def session_security(request: Request, call_next):
+    # Browser mutations must come through the trusted frontend. No cross-origin grants.
+    if request.method not in {"GET", "HEAD", "OPTIONS"} and (
+        request.url.path.startswith("/auth/") or auth.ACCESS in request.cookies
+        or auth.REFRESH in request.cookies
+    ):
+        if (request.headers.get("origin") != settings.frontend_origin
+                or request.headers.get("x-knowvia-request") != "1"):
+            return JSONResponse({"detail": "Request origin rejected."}, status_code=403)
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+    # FastAPI's default validation errors include rejected input values.
+    return JSONResponse({"detail": "Invalid request. Check the submitted fields."}, status_code=422)
+
+
+@app.exception_handler(StorageError)
+async def unavailable(request: Request, exc: StorageError) -> JSONResponse:
+    return JSONResponse({"detail": "Service unavailable."}, status_code=503)
+
+
+app.include_router(auth.router)
 app.include_router(api_router, prefix="")
 
 

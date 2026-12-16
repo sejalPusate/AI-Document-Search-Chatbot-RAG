@@ -17,12 +17,10 @@ Step 4.1 adds free-only OpenRouter generation; one synthetic live RAG run passed
   OpenRouter chat-completion client (live inference disabled by default).
 - Intended flow: PDF/TXT extraction -> overlapping token chunks -> local embeddings
   -> exact pgvector cosine search -> retrieved context -> hosted LLM.
-- API routes support upload, document listing, metadata, deletion, questions and health. Sources currently contain raw
-  passages, not document/page citations.
-- No frontend, authentication, user isolation, conversation
-  history, or deployment pipeline is included.
-- Step 6 persists independent documents in PostgreSQL. Identical file bytes are
-  rejected with HTTP 409. Questions search all documents or one selected ID.
+- Next.js uses real signup and login. Chat still uses sample responses.
+- FastAPI requires a session for uploads, document management and questions.
+  Search and duplicate detection are scoped to the authenticated user.
+  Answers include structured citations and source passages.
 - Retrieved passages and questions are sent to the external inference service.
   This is not a fully local or enterprise-ready data boundary.
 
@@ -57,7 +55,7 @@ may still contain it; this cleanup does not rewrite history.
 ```text
 backend/
   app/
-    main.py            FastAPI entrypoint and CORS
+    main.py            FastAPI entrypoint and CSRF checks
     config.py          Environment-backed settings
     api/routes.py      Upload and question orchestration
     models/schemas.py  Request and response contracts
@@ -68,6 +66,7 @@ backend/
   requirements-dev.txt Test dependencies
   tests/               Synthetic preparation and mocked pipeline tests
   README.md            Backend startup and API reference
+frontend/               Next.js login, signup and demo chat
 archive/legacy_backend/ Historical OpenAI/Supabase prototype; unsupported
 .env.example            Safe configuration template
 AGENTS.md               Engineering and security rules
@@ -81,10 +80,10 @@ from the backend directory.
 
 Follow [the database setup and verification guide](backend/README.md#step-5-postgresql-and-pgvector)
 before uploading. Set the private root `.env` Session pooler `DATABASE_URL` and
-install the database CA locally. Apply migrations 001 then 002 once per new Supabase project. Existing Step 5 projects need only 002.
+install the database CA locally. Apply 001, 002 and 003 once each in order. Stop older API instances before upgrading.
 The backend stores document text, metadata and vectors in the private `knowvia`
 schema. Each document is retained until explicitly deleted. Previous in-memory data requires
-re-upload. The current API has no authentication, so keep it on a trusted network.
+re-upload. Pre-authentication documents stay unassigned and hidden.
 
 ## Local setup (Windows PowerShell)
 
@@ -135,8 +134,15 @@ Invoke-RestMethod http://127.0.0.1:8000/health
 ```
 
 Expected result: `status` is `ok`. This does not establish that upload or generation
-works. CORS currently permits `http://localhost:3000` and
-`http://127.0.0.1:3000`; no frontend is supplied.
+works. Configure the signing key in the [authentication guide](backend/README.md#authentication).
+Start the frontend from the repository root in another terminal.
+
+    cd frontend
+    npm ci
+    npm run dev
+
+Open http://localhost:3000/signup. Use this exact hostname for local cookies
+and the configured request origin. Production requires HTTPS.
 
 See [backend instructions](backend/README.md) for API contracts and
 [engineering rules](AGENTS.md) before changing the implementation.

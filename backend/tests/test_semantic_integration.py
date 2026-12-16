@@ -5,6 +5,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 import pytest
+from conftest import TEST_OWNER
 
 from app.core.embeddings import _get_model
 from app.core.chunker import chunk_document
@@ -26,7 +27,7 @@ def test_enterprise_semantic_retrieval(tmp_path, request, memory_store):
     chunks = chunk_document(extract_text(path, "application/pdf", path.name),
                             tokenizer=model.tokenizer, max_sequence_length=model.max_seq_length)
     assert len(chunks) == 5
-    store = (VectorStore(request.getfixturevalue("database_schema"))
+    store = (VectorStore(TEST_OWNER, request.getfixturevalue("database_schema"))
              if os.getenv("KNOWVIA_TEST_DATABASE") == "isolated" else memory_store)
     store.ingest(chunks, path.read_bytes())
     report = []

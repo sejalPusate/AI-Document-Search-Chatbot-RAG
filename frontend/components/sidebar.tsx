@@ -1,6 +1,8 @@
 ﻿import { useSyncExternalStore } from "react";
 import {
   Library,
+  LogOut,
+  CircleUserRound,
   MessageSquare,
   MessagesSquare,
   Moon,
@@ -23,11 +25,15 @@ function subscribe(callback: () => void) {
 
 export function Sidebar({
   items,
+  email,
+  logout,
   active,
   select,
   close,
 }: {
   items: HistoryItem[];
+  email: string;
+  logout: () => void;
   active: number | null;
   select: (id: number | null) => void;
   close: () => void;
@@ -98,6 +104,22 @@ export function Sidebar({
           </button>
         ))}
       </div>
+      <div className="flex items-center gap-2 border-t px-1 pt-4 text-sm">
+        <CircleUserRound size={20} className="shrink-0 text-muted-foreground" />
+        <div className="min-w-0 flex-1">
+          <div className="text-xs text-muted-foreground">Signed in as</div>
+          <div className="break-all text-xs font-medium">{email}</div>
+        </div>
+        <Button
+          variant="ghost"
+          size="icon"
+          title="Sign out"
+          aria-label="Sign out"
+          onClick={logout}
+        >
+          <LogOut size={17} />
+        </Button>
+      </div>
       <div className="theme-switch" role="group" aria-label="Color theme">
         <button aria-pressed={!dark} onClick={() => theme(false)}>
           <Sun size={16} />
@@ -111,4 +133,3 @@ export function Sidebar({
     </div>
   );
 }
-
