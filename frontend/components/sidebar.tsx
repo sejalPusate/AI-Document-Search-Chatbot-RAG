@@ -24,6 +24,8 @@ function subscribe(callback: () => void) {
 }
 
 export function Sidebar({
+  library,
+  navigate,
   items,
   email,
   logout,
@@ -31,6 +33,8 @@ export function Sidebar({
   select,
   close,
 }: {
+  library: boolean;
+  navigate: (library: boolean) => void;
   items: HistoryItem[];
   email: string;
   logout: () => void;
@@ -78,13 +82,19 @@ export function Sidebar({
         New chat<kbd>Ctrl K</kbd>
       </Button>
       <nav aria-label="Workspace">
-        <div className="nav-item current" aria-current="page">
-          <MessagesSquare size={18} />
-          AI Assistant
-        </div>
-        <button className="nav-item text-muted-foreground" disabled>
-          <Library size={18} />
-          Knowledge Base<span className="soon">Soon</span>
+        <button
+          className={library ? "nav-item" : "nav-item current"}
+          aria-current={!library ? "page" : undefined}
+          onClick={() => navigate(false)}
+        >
+          <MessagesSquare size={18} /> AI Assistant
+        </button>
+        <button
+          className={library ? "nav-item current" : "nav-item"}
+          aria-current={library ? "page" : undefined}
+          onClick={() => navigate(true)}
+        >
+          <Library size={18} /> Knowledge Base
         </button>
       </nav>
       <h2>Recent chats</h2>

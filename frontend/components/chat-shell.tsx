@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { Menu, PanelLeft, X, FlaskConical } from "lucide-react";
+import { useEffectEvent, useEffect, useRef, useState } from "react";
+import { Menu, PanelLeft, BookOpen, Upload } from "lucide-react";
 import { Sidebar, type HistoryItem } from "@/components/sidebar";
 import { Composer, Welcome } from "@/components/composer";
 import {
@@ -10,13 +10,16 @@ import {
   type Turn,
 } from "@/components/messages";
 import { Button } from "@/components/ui/button";
+import type { Account } from "@/lib/session";
 import { ask } from "@/lib/ask";
 
+import { KnowledgeBase, useDocuments } from "./knowledge-base";
+import { RateLimitError, errorMessage, type DocumentInfo } from "@/lib/api";
+
 interface Chat extends HistoryItem {
+  scope?: DocumentInfo;
   turns: Turn[];
 }
-
-import type { Account } from "@/lib/session";
 
 export default function ChatShell({
   account,
@@ -29,30 +32,65 @@ export default function ChatShell({
   const [chats, setChats] = useState<Chat[]>([]);
   const [active, setActive] = useState<number | null>(null);
   const [draft, setDraft] = useState("");
+  const [retryAt, setRetryAt] = useState(0);
+  const [wait, setWait] = useState(0);
+  useEffect(() => {
+    if (!retryAt) return;
+    const timer = window.setInterval(() => {
+      const seconds = Math.max(0, Math.ceil((retryAt - Date.now()) / 1000));
+      setWait(seconds);
+      if (!seconds) window.clearInterval(timer);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [retryAt]);
   const drawer = useRef<HTMLDialogElement>(null);
-  const info = useRef<HTMLDialogElement>(null);
+  const docs = useDocuments();
+  const [library, setLibrary] = useState(false);
+  const [scope, setScope] = useState<DocumentInfo>();
+  const requests = useRef(new Map<number, AbortController>());
+  const empty = !docs.loading && !docs.error && !docs.rows.length;
+
+  function navigate(show: boolean) {
+    drawer.current?.close();
+    window.location.hash = show ? "knowledge-base" : "assistant";
+    setLibrary(show);
+  }
+
+  useEffect(() => {
+    const controllers = requests.current;
+    const sync = () => setLibrary(window.location.hash === "#knowledge-base");
+    sync();
+    window.addEventListener("hashchange", sync);
+    return () => {
+      window.removeEventListener("hashchange", sync);
+      controllers.forEach((c) => c.abort());
+    };
+  }, []);
   const feed = useRef<HTMLDivElement>(null);
   const nextId = useRef(0);
   const chat = chats.find((c) => c.id === active);
   const last = chat?.turns.at(-1);
   const busy = !!last && !last.response && !last.failed;
 
-  function select(id: number | null) {
+  function select(id: number | null, doc?: DocumentInfo) {
+    navigate(false);
+    setScope(doc ?? chats.find((c) => c.id === id)?.scope);
     setActive(id);
     setDraft("");
     drawer.current?.close();
     requestAnimationFrame(() => document.getElementById("question")?.focus());
   }
 
+  const newChat = useEffectEvent(() => select(null));
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
       if (
         (event.ctrlKey || event.metaKey) &&
         event.key.toLowerCase() === "k" &&
-        !info.current?.open
+        !document.querySelector("dialog[open]")
       ) {
         event.preventDefault();
-        select(null);
+        newChat();
       }
     }
     function resize() {
@@ -67,21 +105,52 @@ export default function ChatShell({
   }, []);
   useEffect(() => {
     if (feed.current) feed.current.scrollTop = feed.current.scrollHeight;
-  }, [last, active]);
+  }, [last, active, library]);
 
   async function send(text: string) {
     const question = text.trim();
-    if (!question || busy) return;
+    if (!question || busy || wait || empty || docs.loading || docs.error)
+      return;
     const id = active ?? ++nextId.current;
-    const turns = [...(chat?.turns ?? []), { question }];
-    const updated = { id, title: chat?.title ?? question, turns };
+    if (requests.current.has(id)) return;
+    const previous = chat?.turns ?? [];
+    const repeat =
+      last?.limited &&
+      last.question === question &&
+      last.documentId === scope?.id;
+    const turns = [
+      ...(repeat ? previous.slice(0, -1) : previous),
+      { question },
+    ];
+    const updated = { id, scope, title: chat?.title ?? question, turns };
     setChats((old) => [updated, ...old.filter((c) => c.id !== id)]);
-    select(id);
+    setActive(id);
+    setDraft("");
+    const controller = new AbortController();
+    requests.current.set(id, controller);
     let result: Turn;
     try {
-      result = { question, response: await ask({ question }) };
-    } catch {
-      result = { question, failed: true };
+      result = {
+        question,
+        response: await ask(
+          { question, document_id: scope?.id },
+          controller.signal,
+        ),
+      };
+    } catch (error) {
+      const limited = error instanceof RateLimitError;
+      if (limited) {
+        setRetryAt(error.retryAt);
+        setWait(Math.max(0, Math.ceil((error.retryAt - Date.now()) / 1000)));
+      }
+      result = {
+        question,
+        failed: errorMessage(error),
+        limited,
+        documentId: scope?.id,
+      };
+    } finally {
+      requests.current.delete(id);
     }
     setChats((old) =>
       old.map((c) =>
@@ -92,6 +161,8 @@ export default function ChatShell({
 
   const sidebar = (
     <Sidebar
+      library={library}
+      navigate={navigate}
       email={account.email}
       logout={logout}
       items={chats}
@@ -101,7 +172,54 @@ export default function ChatShell({
     />
   );
   const composer = (
-    <Composer value={draft} change={setDraft} busy={busy} send={send} />
+    <Composer
+      value={draft}
+      change={setDraft}
+      busy={busy}
+      send={send}
+      disabled={empty || docs.loading || !!docs.error}
+      wait={wait}
+      cancel={() => {
+        if (active) requests.current.get(active)?.abort();
+      }}
+      scope={
+        <label className="flex min-w-0 items-center gap-2 text-[13px] text-muted-foreground">
+          <BookOpen size={16} className="shrink-0" />
+          <select
+            className="min-w-0 max-w-[48vw] truncate bg-card sm:max-w-xs"
+            aria-label="Search documents"
+            value={scope?.id ?? ""}
+            disabled={busy}
+            onChange={(event) => {
+              const value = event.target.value;
+              if (value === "more") return navigate(true);
+              const selected = docs.rows.find(
+                (doc) => doc.id === Number(value),
+              );
+              setScope(selected);
+              setChats((old) =>
+                old.map((c) =>
+                  c.id === active ? { ...c, scope: selected } : c,
+                ),
+              );
+            }}
+          >
+            <option value="">All documents</option>
+            {scope && !docs.rows.some((d) => d.id === scope.id) && (
+              <option value={scope.id}>{scope.filename}</option>
+            )}
+            {docs.rows.map((doc) => (
+              <option key={doc.id} value={doc.id}>
+                {doc.filename}
+              </option>
+            ))}
+            {(docs.more || docs.page > 0) && (
+              <option value="more">Browse all files&hellip;</option>
+            )}
+          </select>
+        </label>
+      }
+    />
   );
   return (
     <div className="shell">
@@ -138,69 +256,118 @@ export default function ChatShell({
             <Menu size={20} />
           </Button>
           <span className="divider" />
-          AI Assistant
-          <button className="demo" onClick={() => info.current?.showModal()}>
-            <span />
-            Demo mode
-          </button>
-        </header>
-        <dialog className="info" ref={info} aria-labelledby="demo-title">
-          <div className="flex items-center gap-2">
-            <FlaskConical size={19} />
-            <h2 id="demo-title" className="font-semibold">
-              Demo mode
-            </h2>
+          {library ? "Knowledge Base" : "AI Assistant"}
+          {!library && (
             <Button
-              size="icon"
-              variant="ghost"
               className="ml-auto"
-              aria-label="Close"
-              onClick={() => info.current?.close()}
+              size="sm"
+              variant="outline"
+              onClick={() => navigate(true)}
             >
-              <X size={18} />
+              <Upload size={15} />
+              Upload
             </Button>
-          </div>
-          <p className="mt-3 text-sm leading-6 text-muted-foreground">
-            Answers come from sample policies on leave, remote work, expenses
-            and IT security. No live AI or company documents are connected.
-            Chats stay in this tab until you refresh or close it.
-          </p>
-        </dialog>
-        {chat ? (
-          <>
-            <div
-              className="feed"
-              ref={feed}
-              role="log"
-              aria-label="Conversation"
-            >
-              <div className="column">
-                {chat.turns.map((turn, i) => (
-                  <div key={chat.id + "-" + i}>
-                    <UserMessage question={turn.question} />
-                    <AssistantMessage
-                      turn={turn}
-                      retry={() => {
-                        setDraft(turn.question);
-                        document.getElementById("question")?.focus();
-                      }}
-                    />
-                  </div>
-                ))}
-              </div>
-            </div>
-            <div className="column dock">{composer}</div>
-          </>
+          )}
+        </header>
+        {library ? (
+          <KnowledgeBase
+            docs={docs}
+            start={(doc) => select(null, doc)}
+            removed={(id) => {
+              if (scope?.id === id) setScope(undefined);
+              setChats((old) =>
+                old.map((c) =>
+                  c.scope?.id === id ? { ...c, scope: undefined } : c,
+                ),
+              );
+            }}
+          />
         ) : (
-          <div className="landing">
-            <div className="column">
-              <Welcome send={send}>{composer}</Welcome>
-            </div>
-          </div>
+          <>
+            {docs.error && (
+              <p role="alert" className="notice">
+                {docs.error}{" "}
+                <Button size="sm" variant="outline" onClick={docs.reload}>
+                  Retry
+                </Button>
+              </p>
+            )}
+            {empty && chat && (
+              <p className="notice">
+                Upload a document to continue asking questions.
+              </p>
+            )}
+            {chat ? (
+              <>
+                <div
+                  className="feed"
+                  ref={feed}
+                  role="log"
+                  aria-label="Conversation"
+                >
+                  <div className="column">
+                    {chat.turns.map((turn, i) => (
+                      <div key={chat.id + "-" + i}>
+                        <UserMessage question={turn.question} />
+                        <AssistantMessage
+                          turn={turn}
+                          retryNow={
+                            turn === last &&
+                            turn.limited &&
+                            turn.documentId === scope?.id &&
+                            !draft &&
+                            !empty &&
+                            !docs.error &&
+                            !docs.loading
+                              ? () => send(turn.question)
+                              : undefined
+                          }
+                          waiting={wait > 0}
+                          retry={() => {
+                            setDraft(turn.question);
+                            document.getElementById("question")?.focus();
+                          }}
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </div>
+                <div className="column dock">{composer}</div>
+              </>
+            ) : (
+              <div className="landing">
+                <div className="column">
+                  <Welcome
+                    send={send}
+                    suggestions={
+                      !empty && !docs.error && !docs.loading && !wait
+                    }
+                  >
+                    {docs.loading ? (
+                      <p role="status">Loading documents&hellip;</p>
+                    ) : empty ? (
+                      <div className="rounded-2xl border bg-card p-6">
+                        <h2 className="mb-1 font-semibold">
+                          Start with your first document
+                        </h2>
+                        <div className="mb-4 text-sm text-muted-foreground">
+                          Add a PDF or TXT file to get answers with sources.
+                        </div>
+                        <Button onClick={() => navigate(true)}>
+                          <Upload size={16} />
+                          Upload document
+                        </Button>
+                      </div>
+                    ) : (
+                      composer
+                    )}
+                  </Welcome>
+                </div>
+              </div>
+            )}
+            <footer>Knowvia uses AI, can make mistakes</footer>
+          </>
         )}
-        <footer>
-          Demo only. Responses use sample documents and may be inaccurate.
-        </footer>
       </main>
     </div>
   );

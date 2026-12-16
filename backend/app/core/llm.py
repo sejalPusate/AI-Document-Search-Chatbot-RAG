@@ -48,6 +48,7 @@ class LLMError(Exception):
     def __init__(self, message: str, status_code: int = 502):
         super().__init__(message)
         self.status_code = status_code
+        self.retry_after: int | None = None
 
 
 # All diagnostic text is locally defined. Provider strings are never returned.
@@ -116,7 +117,7 @@ def _rate_limit_details(response: requests.Response) -> dict[str, str | int]:
                 seconds = float("nan")
         if math.isfinite(seconds) and 0 <= seconds <= 31536000:
             details["retry_after_seconds"] = math.ceil(seconds)
-    if "rate_limit" in details and "rate_remaining" in details:
+    if "rate_limit" in details and details.get("rate_remaining") == 0:
         details["rate_scope"] = "openrouter"
     else:
         try:
@@ -135,6 +136,14 @@ def _rate_limit_details(response: requests.Response) -> dict[str, str | int]:
     return details
 
 
+def _reset_delay(details: dict[str, str | int]) -> float:
+    # A platform window with capacity remaining is not an upstream provider cooldown.
+    reset = details.get("rate_reset_epoch_ms")
+    if isinstance(reset, int) and not details.get("rate_remaining"):
+        return max(0.0, reset / 1000 - time.time())
+    return 0.0
+
+
 def _http_error(response: requests.Response) -> LLMError:
     """Expose upstream status and a fixed category while preserving API status."""
     status = response.status_code
@@ -151,11 +160,17 @@ def _http_error(response: requests.Response) -> LLMError:
     diagnostic = f"LLM request failed (upstream_http={status}; category={category}"
     if hint:
         diagnostic += f"; provider_hint={hint}"
-    if status == 429:
-        for name, value in _rate_limit_details(response).items():
+    limits = _rate_limit_details(response) if status == 429 else {}
+    if limits:
+        for name, value in limits.items():
             diagnostic += f"; {name}={value}"
     diagnostic += ")."
-    return LLMError(diagnostic, 503 if status == 429 else 502)
+    error = LLMError(diagnostic, 503 if status == 429 else 502)
+    if limits:
+        wait = max(int(limits.get("retry_after_seconds", 0)), math.ceil(_reset_delay(limits)))
+        if 0 < wait <= 31536000:
+            error.retry_after = wait
+    return error
 
 
 @dataclass(frozen=True)
@@ -304,9 +319,8 @@ def generate_from_prompt(prompt: PreparedPrompt) -> str:
             status = response.status_code
             if status == 429:
                 delay = _retry_delay(attempt, response.headers.get("Retry-After"))
-                reset = _rate_limit_details(response).get("rate_reset_epoch_ms")
-                if isinstance(reset, int) and delay is not None:
-                    delay = max(delay, reset / 1000 - time.time())
+                if delay is not None:
+                    delay = max(delay, _reset_delay(_rate_limit_details(response)))
                     if delay > settings.llm_retry_max_seconds:
                         delay = None  # Do not retry before the platform reset.
                 if attempt < settings.llm_max_retries and delay is not None:

@@ -7,6 +7,7 @@ from fastapi import Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from app.api import auth
+from app.api.routes import MAX_UPLOAD_BYTES
 from app.config import settings
 from app.core.vector_store import StorageError
 
@@ -36,6 +37,13 @@ async def session_security(request: Request, call_next):
         if (request.headers.get("origin") != settings.frontend_origin
                 or request.headers.get("x-knowvia-request") != "1"):
             return JSONResponse({"detail": "Request origin rejected."}, status_code=403)
+    if request.url.path.rstrip("/") == "/upload" and request.method == "POST":
+        # Bound multipart spooling before FastAPI parses the body. Allow form overhead.
+        size = request.headers.get("content-length", "")
+        if not size.isdecimal() or len(size) > 16 or "transfer-encoding" in request.headers:
+            return JSONResponse({"detail": "Content length required."}, status_code=411)
+        if int(size) > MAX_UPLOAD_BYTES + 65536:
+            return JSONResponse({"detail": "Upload too large."}, status_code=413)
     response = await call_next(request)
     response.headers["Cache-Control"] = "no-store"
     return response

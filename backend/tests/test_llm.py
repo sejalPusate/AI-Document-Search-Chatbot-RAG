@@ -566,3 +566,30 @@ def test_refusal_with_spurious_references_is_never_cited(chunk):
     assert body.answer == llm.INSUFFICIENT
     assert body.citations == []
     assert body.citation_status == "insufficient"
+
+
+def test_upstream_busy_with_platform_capacity_retries(chunk, monkeypatch):
+    headers = {"X-RateLimit-Remaining": "4", "X-RateLimit-Limit": "20",
+               "X-RateLimit-Reset": "1800000060000", "Retry-After": "3"}
+    limited = response(429, {"error": {"message": "Rate-limited upstream"}}, headers)
+    assert llm._rate_limit_details(limited)["rate_scope"] == "upstream_provider"
+    monkeypatch.setattr(llm.time, "time", lambda: 1800000000)
+    post = Mock(side_effect=[limited, response()])
+    monkeypatch.setattr(llm.requests, "post", post)
+    assert llm.generate_answer("leave?", [chunk])
+    llm.time.sleep.assert_called_once_with(3)
+    assert post.call_count == 2
+
+
+def test_ask_propagates_longer_rate_limit_wait(chunk, monkeypatch):
+    monkeypatch.setitem(app.dependency_overrides, routes.user_store,
+                        lambda: Mock(search=Mock(return_value=[chunk])))
+    monkeypatch.setattr(llm.time, "time", lambda: 1800000000)
+    post = Mock(return_value=response(429, headers={
+        "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1800000060000", "Retry-After": "15"}))
+    monkeypatch.setattr(llm.requests, "post", post)
+    with TestClient(app) as client:
+        result = client.post("/ask", json={"question": "leave?"})
+    assert result.status_code == 503
+    assert result.headers["Retry-After"] == "60"
+    assert post.call_count == 1
