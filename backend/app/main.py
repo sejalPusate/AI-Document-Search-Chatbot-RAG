@@ -6,7 +6,8 @@ from fastapi import FastAPI
 from fastapi import Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from app.api import auth
+from app.api import auth, conversations
+from app.core import history
 from app.api.routes import MAX_UPLOAD_BYTES
 from app.config import settings
 from app.core.vector_store import StorageError
@@ -60,6 +61,17 @@ async def unavailable(request: Request, exc: StorageError) -> JSONResponse:
     return JSONResponse({"detail": "Service unavailable."}, status_code=503)
 
 
+@app.exception_handler(history.NotFound)
+async def missing_conversation(request: Request, exc: history.NotFound) -> JSONResponse:
+    return JSONResponse({"detail": "Conversation not found."}, status_code=404)
+
+
+@app.exception_handler(history.Conflict)
+async def conflict(request: Request, exc: history.Conflict) -> JSONResponse:
+    return JSONResponse({"detail": "Conversation busy or changed. Reopen it and try again."}, status_code=409)
+
+
+app.include_router(conversations.router)
 app.include_router(auth.router)
 app.include_router(api_router, prefix="")
 

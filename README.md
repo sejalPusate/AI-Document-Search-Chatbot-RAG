@@ -20,7 +20,9 @@ Step 4.1 adds free-only OpenRouter generation; one synthetic live RAG run passed
 - Next.js connects to FastAPI through same-origin /api routes. Sign in, open
   Knowledge Base and upload one PDF or UTF-8 TXT file at a time (up to 5 MiB).
   Use Ask on a file to search that document or select All documents in chat.
-  Chat history lasts until refresh, sign-out or closing the tab.
+  Completed conversations and their citation snapshots persist per account.
+  Reopen, rename or delete them from Recent chats. Deleting a document leaves
+  previous chat snapshots intact. Delete the chat to remove those copies.
 - FastAPI requires a session for uploads, document management and questions.
   Search and duplicate detection are scoped to the authenticated user.
   Answers include structured citations and source passages.
@@ -83,7 +85,7 @@ from the backend directory.
 
 Follow [the database setup and verification guide](backend/README.md#step-5-postgresql-and-pgvector)
 before uploading. Set the private root `.env` Session pooler `DATABASE_URL` and
-install the database CA locally. Apply 001, 002 and 003 once each in order. Stop older API instances before upgrading.
+install the database CA locally. Apply 001, 002, 003 and 004 once each in order. Stop older API instances before upgrading.
 The backend stores document text, metadata and vectors in the private `knowvia`
 schema. Each document is retained until explicitly deleted. Previous in-memory data requires
 re-upload. Pre-authentication documents stay unassigned and hidden.

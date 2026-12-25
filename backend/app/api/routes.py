@@ -8,6 +8,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, File, HTTPException, Path as PathParam, Query, Response, UploadFile
 
 from app.config import settings
+from app.core import history
 from app.core.chunker import chunk_document
 from app.core.embeddings import _get_model
 from app.core.parser import extract_text
@@ -116,14 +117,47 @@ def delete_document(vector_store: Store, document_id: int = PathParam(gt=0, le=2
 @router.post("/ask", response_model=AskResponse)
 async def ask(body: AskRequest, vector_store: Store) -> AskResponse:
     """Retrieve relevant chunks, generate an answer, return answer and sources."""
-    from app.core.llm import LLMError, cited_response, generate_from_prompt, prepare_prompt
-
     question = body.question.strip()
-    if not question:
+    if not question or "\x00" in question:
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
 
+    return await asyncio.to_thread(_answer, body, vector_store, question)
+
+
+def _answer(body: AskRequest, vector_store: VectorStore, question: str) -> AskResponse:
+    turn = history.reserve(vector_store.user_id, body) if body.conversation_id else None
+    if isinstance(turn, AskResponse):
+        return turn
     try:
-        sources = await asyncio.to_thread(vector_store.search, question, settings.top_k, body.document_id)
+        result, evidence = _generate(body, vector_store, question, turn.hints if turn else [])
+        if turn:
+            history.complete(turn, body, result, evidence)
+        return result
+    except Exception:
+        if turn:
+            history.release(turn)
+        raise
+
+
+def _search_query(question: str, hints: list[str]) -> str:
+    """Drop the oldest hints first. A valid standalone query must still fit MiniLM."""
+    if hints:
+        model = _get_model()
+        limit = min(model.max_seq_length, model.tokenizer.model_max_length)
+        for start in range(len(hints)):
+            query = " ".join([question, *hints[start:]])
+            if len(model.tokenizer.encode(query, add_special_tokens=True, truncation=False)) <= limit:
+                return query
+    return question
+
+
+def _generate(body: AskRequest, vector_store: VectorStore, question: str,
+              hints: list[str]) -> tuple[AskResponse, set[int]]:
+    from app.core.llm import LLMError, cited_response, generate_from_prompt, prepare_prompt
+
+    try:
+        query = _search_query(question, hints)
+        sources = vector_store.search(query, settings.top_k, body.document_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except StorageError:
@@ -135,10 +169,10 @@ async def ask(body: AskRequest, vector_store: Store) -> AskResponse:
     if not sources:
         raise HTTPException(status_code=400, detail="No document indexed. Upload a PDF or TXT file first.")
     try:
-        prompt = prepare_prompt(question, sources)
-        answer = await asyncio.to_thread(generate_from_prompt, prompt)
+        prompt = prepare_prompt(question, sources, hints)
+        answer = generate_from_prompt(prompt)
     except LLMError as exc:
         headers = {"Retry-After": str(exc.retry_after)} if exc.retry_after else None
         raise HTTPException(status_code=exc.status_code, detail=str(exc), headers=headers) from None
 
-    return cited_response(answer, prompt)
+    return cited_response(answer, prompt), {source.document_id for source in sources} if body.conversation_id else set()

@@ -11,6 +11,9 @@ const config: NextConfig = {
       "auth/logout",
       "ask",
       "upload",
+      "conversations",
+      "conversations/:id",
+      "conversations/:id/messages",
       "documents",
       "documents/:id",
     ].map((action) => ({
