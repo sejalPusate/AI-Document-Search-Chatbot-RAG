@@ -117,6 +117,8 @@ def database_schema(request):
         db.execute(upgrade.split("BEGIN;", 1)[1].split("COMMIT;", 1)[0].replace("knowvia", name))
         auth = (Path(__file__).resolve().parents[1] / "migrations/003_authentication.sql").read_text()
         db.execute(auth.split("BEGIN;", 1)[1].split("COMMIT;", 1)[0].replace("knowvia", name))
+        history = (Path(__file__).resolve().parents[1] / "migrations/004_conversation_history.sql").read_text()
+        db.execute(history.split("BEGIN;", 1)[1].split("COMMIT;", 1)[0].replace("knowvia", name))
         db.execute(sql.SQL("INSERT INTO {}.users(id,email,password_hash) VALUES (%s,%s,%s)").format(
             sql.Identifier(name)), (TEST_OWNER, "tester@example.org", "$argon2id$disabled"))
     try:

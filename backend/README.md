@@ -76,6 +76,39 @@ The same-origin proxy also forwards /api/upload, /api/documents,
 /api/documents/{id} and /api/ask. Send uploads with a Content-Length header.
 The 5 MiB file limit allows up to 64 KiB additional multipart overhead. No cross-origin browser access is granted.
 
+## Conversation history
+
+Run migration 004 once after 003. All routes below use the same authenticated
+cookie session and write protection as documents. Prefix with /api in Next.js.
+
+| Method | Path | Behavior |
+| --- | --- | --- |
+| POST | /conversations | Create an empty chat. An optional JSON id UUID makes retries safe. |
+| GET | /conversations | Most recently updated first. limit defaults to 20 (maximum 100), offset to 0. |
+| GET | /conversations/{id} | Owner-only title, timestamps, message_count and busy flag. |
+| PATCH | /conversations/{id} | Send title (1-120 characters). |
+| DELETE | /conversations/{id} | Remove the chat and its messages, returning 204. |
+| GET | /conversations/{id}/messages | Latest messages in chronological order. limit defaults to 40 (maximum 100). For older messages pass before equal to the first position on the current page. |
+
+POST /ask accepts optional conversation_id and request_id UUIDs. Without a
+conversation it remains stateless. Pass document_id for each filtered question.
+Use one new request_id per logical turn and reuse it only to retry that turn.
+A completed retry returns the saved response. An active turn or conflicting
+reuse returns 409. Missing and inaccessible chats return 404.
+
+The backend reserves one turn at a time without keeping a transaction open
+during generation. A process crash can leave a reservation for up to 20 minutes.
+A failed generation stores no partial messages. A successful turn inserts both
+messages and updates the title and count in a single transaction. An empty
+conversation may remain after failure. Closing the browser does not guarantee
+cancellation of an in-flight request.
+
+For likely follow-ups, up to three recent same-scope user questions (240
+characters each) can inform search and generation. Only fresh retrieved passages
+are evidence. Prior questions can leave the server with the current prompt.
+Deleting a document removes it from new retrieval. Historical message content,
+source passages and citation snapshots remain until the chat is deleted.
+
 ## Step 5 PostgreSQL and pgvector
 
 1. In the root `.env`, set `DATABASE_URL` to the Supabase Session pooler URI
@@ -88,11 +121,12 @@ The 5 MiB file limit allows up to 64 KiB additional multipart overhead. No cross
 3. For a new Supabase project, review and run
    [001_document_storage.sql](migrations/001_document_storage.sql), followed by
    [002_multi_document.sql](migrations/002_multi_document.sql) and
-   [003_authentication.sql](migrations/003_authentication.sql), once in the
+   [003_authentication.sql](migrations/003_authentication.sql) then
+   [004_conversation_history.sql](migrations/004_conversation_history.sql), once in the
    Supabase SQL Editor as the backend owner. Requires the Supabase `extensions`
    schema, with pgvector installed there or available for installation. The script
    intentionally fails if the application schema already exists. Startup never
-   applies DDL. For an existing Step 5 installation, stop all old servers and run 002 then 003. Migration 002 briefly locks the tables and retains the original row at ID 1. Its original
+   applies DDL. For an existing Step 5 installation, stop all old servers and run 002, 003 and 004. Migration 002 briefly locks the tables and retains the original row at ID 1. Its original
    bytes were never stored, so its size and hash remain null and duplicate detection
    cannot compare uploads against it. File type is inferred from its extension.
    New IDs start at 2 and can have gaps. Do not run the Step 5 writer after upgrading.
@@ -139,7 +173,7 @@ without it. No hosted inference is needed for these checks.
 
 ## Current limitations
 
-Each user has a private document collection. There is no backend conversation memory or OCR. Questions
+Each user has a private document collection. OCR is unsupported. Questions
 and selected passages leave the backend when hosted generation is enabled.
 
 ## Document preparation

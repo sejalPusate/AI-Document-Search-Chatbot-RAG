@@ -45,6 +45,13 @@ async function failure(response: Response, path: string) {
   ) {
     return "AI generation is not configured. You can still manage documents in Knowledge Base.";
   }
+  if (
+    response.status === 404 &&
+    (path.startsWith("conversations") || detail === "Conversation not found.")
+  )
+    return "Conversation unavailable. Open another chat.";
+  if (response.status === 409 && path !== "upload")
+    return "This conversation is busy or changed. Reopen it before trying again.";
   if (response.status === 409)
     return "This document is already indexed in your knowledge base.";
   if (response.status === 413) return "Choose a file up to 5 MiB.";

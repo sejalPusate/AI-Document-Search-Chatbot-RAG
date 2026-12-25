@@ -19,7 +19,12 @@ export interface AskResponse {
 }
 
 export function ask(
-  body: { question: string; document_id?: number },
+  body: {
+    question: string;
+    document_id?: number;
+    conversation_id?: string;
+    request_id?: string;
+  },
   signal: AbortSignal,
 ) {
   return request<AskResponse>("ask", {

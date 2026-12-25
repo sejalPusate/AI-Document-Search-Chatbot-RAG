@@ -2,7 +2,7 @@
 
 import { useEffectEvent, useEffect, useRef, useState } from "react";
 import { Menu, PanelLeft, BookOpen, Upload } from "lucide-react";
-import { Sidebar, type HistoryItem } from "@/components/sidebar";
+import { Sidebar } from "@/components/sidebar";
 import { Composer, Welcome } from "@/components/composer";
 import {
   UserMessage,
@@ -16,8 +16,13 @@ import { ask } from "@/lib/ask";
 import { KnowledgeBase, useDocuments } from "./knowledge-base";
 import { RateLimitError, errorMessage, type DocumentInfo } from "@/lib/api";
 
-interface Chat extends HistoryItem {
-  scope?: DocumentInfo;
+import { createConversation, loadTurns, useHistory } from "@/lib/conversations";
+type Scope = Pick<DocumentInfo, "id" | "filename">;
+interface Chat {
+  id: string;
+  saved: boolean;
+  before?: number;
+  scope?: Scope;
   turns: Turn[];
 }
 
@@ -30,7 +35,11 @@ export default function ChatShell({
 }) {
   const [collapsed, setCollapsed] = useState(false);
   const [chats, setChats] = useState<Chat[]>([]);
-  const [active, setActive] = useState<number | null>(null);
+  const [active, setActive] = useState<string | null>(null);
+  const history = useHistory();
+  const reading = useRef<AbortController | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [readError, setReadError] = useState("");
   const [draft, setDraft] = useState("");
   const [retryAt, setRetryAt] = useState(0);
   const [wait, setWait] = useState(0);
@@ -46,41 +55,94 @@ export default function ChatShell({
   const drawer = useRef<HTMLDialogElement>(null);
   const docs = useDocuments();
   const [library, setLibrary] = useState(false);
-  const [scope, setScope] = useState<DocumentInfo>();
-  const requests = useRef(new Map<number, AbortController>());
+  const [scope, setScope] = useState<Scope>();
+  const requests = useRef(new Map<string, AbortController>());
   const empty = !docs.loading && !docs.error && !docs.rows.length;
 
   function navigate(show: boolean) {
     drawer.current?.close();
-    window.location.hash = show ? "knowledge-base" : "assistant";
+    window.location.hash = show
+      ? "knowledge-base"
+      : active
+        ? "chat/" + active
+        : "assistant";
     setLibrary(show);
   }
 
-  useEffect(() => {
-    const controllers = requests.current;
-    const sync = () => setLibrary(window.location.hash === "#knowledge-base");
-    sync();
-    window.addEventListener("hashchange", sync);
-    return () => {
-      window.removeEventListener("hashchange", sync);
-      controllers.forEach((c) => c.abort());
-    };
-  }, []);
   const feed = useRef<HTMLDivElement>(null);
-  const nextId = useRef(0);
+
   const chat = chats.find((c) => c.id === active);
   const last = chat?.turns.at(-1);
   const busy = !!last && !last.response && !last.failed;
 
-  function select(id: number | null, doc?: DocumentInfo) {
-    navigate(false);
-    setScope(doc ?? chats.find((c) => c.id === id)?.scope);
-    setActive(id);
-    setDraft("");
-    drawer.current?.close();
-    requestAnimationFrame(() => document.getElementById("question")?.focus());
+  async function openChat(id: string, before?: number) {
+    reading.current?.abort();
+    const controller = new AbortController();
+    reading.current = controller;
+    setReadError("");
+    setLoading(true);
+    try {
+      const page = await loadTurns(id, controller.signal, before);
+      if (controller.signal.aborted) return;
+      if (!before) setScope(page.scope);
+      setChats((old) => {
+        const previous = old.find((c) => c.id === id);
+        const restored = {
+          id,
+          saved: true,
+          scope: before ? previous?.scope : page.scope,
+          before: page.before,
+          turns: before
+            ? [...page.turns, ...(previous?.turns ?? [])]
+            : page.turns,
+        };
+        return [...old.filter((c) => c.id !== id), restored];
+      });
+    } catch (error) {
+      if (!controller.signal.aborted) setReadError(errorMessage(error));
+    } finally {
+      if (!controller.signal.aborted) setLoading(false);
+    }
   }
 
+  function select(id: string | null, doc?: DocumentInfo) {
+    drawer.current?.close();
+    reading.current?.abort();
+    setLoading(false);
+    setReadError("");
+    setLibrary(false);
+    window.location.hash = id ? "chat/" + id : "assistant";
+    setActive(id);
+    setDraft("");
+    const cached = chats.find((c) => c.id === id);
+    setScope(doc ?? cached?.scope);
+    if (id && !requests.current.has(id)) void openChat(id);
+    else
+      requestAnimationFrame(() => document.getElementById("question")?.focus());
+  }
+
+  const restore = useEffectEvent(() => {
+    const hash = window.location.hash;
+    if (hash === "#knowledge-base") {
+      setLibrary(true);
+      return;
+    }
+    setLibrary(false);
+    const id = hash.match(/^#chat\/([a-f0-9-]{36})$/i)?.[1] ?? null;
+    if (id !== active) select(id);
+  });
+
+  useEffect(() => {
+    const controllers = requests.current;
+    const sync = () => restore();
+    sync();
+    window.addEventListener("hashchange", sync);
+    return () => {
+      window.removeEventListener("hashchange", sync);
+      reading.current?.abort();
+      controllers.forEach((c) => c.abort());
+    };
+  }, []);
   const newChat = useEffectEvent(() => select(null));
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
@@ -109,31 +171,60 @@ export default function ChatShell({
 
   async function send(text: string) {
     const question = text.trim();
-    if (!question || busy || wait || empty || docs.loading || docs.error)
+    if (
+      !question ||
+      loading ||
+      readError ||
+      busy ||
+      wait ||
+      empty ||
+      docs.loading ||
+      docs.error
+    )
       return;
-    const id = active ?? ++nextId.current;
+    const id = active ?? crypto.randomUUID();
     if (requests.current.has(id)) return;
     const previous = chat?.turns ?? [];
     const repeat =
-      last?.limited &&
+      last?.failed &&
       last.question === question &&
       last.documentId === scope?.id;
+    const requestId = repeat && last ? last.requestId : crypto.randomUUID();
     const turns = [
       ...(repeat ? previous.slice(0, -1) : previous),
-      { question },
+      { question, requestId, documentId: scope?.id },
     ];
-    const updated = { id, scope, title: chat?.title ?? question, turns };
+    const updated = {
+      id,
+      scope,
+      saved: chat?.saved ?? false,
+      before: chat?.before,
+      turns,
+    };
     setChats((old) => [updated, ...old.filter((c) => c.id !== id)]);
     setActive(id);
+    window.history.replaceState(null, "", "#chat/" + id);
     setDraft("");
     const controller = new AbortController();
     requests.current.set(id, controller);
     let result: Turn;
+    let saved = updated.saved;
     try {
+      if (!saved) {
+        await createConversation(id, controller.signal);
+        saved = true;
+      }
       result = {
         question,
+        requestId,
+        documentId: scope?.id,
         response: await ask(
-          { question, document_id: scope?.id },
+          {
+            question,
+            document_id: scope?.id,
+            conversation_id: id,
+            request_id: requestId,
+          },
           controller.signal,
         ),
       };
@@ -145,16 +236,20 @@ export default function ChatShell({
       }
       result = {
         question,
+        requestId,
         failed: errorMessage(error),
         limited,
         documentId: scope?.id,
       };
     } finally {
       requests.current.delete(id);
+      if (saved) history.refresh();
     }
     setChats((old) =>
       old.map((c) =>
-        c.id === id ? { ...c, turns: [...turns.slice(0, -1), result] } : c,
+        c.id === id
+          ? { ...c, saved, turns: [...turns.slice(0, -1), result] }
+          : c,
       ),
     );
   }
@@ -165,7 +260,12 @@ export default function ChatShell({
       navigate={navigate}
       email={account.email}
       logout={logout}
-      items={chats}
+      history={history}
+      onDeleted={(id) => {
+        requests.current.get(id)?.abort();
+        if (id === active) select(null);
+        setChats((old) => old.filter((c) => c.id !== id));
+      }}
       active={active}
       select={select}
       close={() => drawer.current?.close()}
@@ -177,7 +277,7 @@ export default function ChatShell({
       change={setDraft}
       busy={busy}
       send={send}
-      disabled={empty || docs.loading || !!docs.error}
+      disabled={loading || !!readError || empty || docs.loading || !!docs.error}
       wait={wait}
       cancel={() => {
         if (active) requests.current.get(active)?.abort();
@@ -297,7 +397,19 @@ export default function ChatShell({
                 Upload a document to continue asking questions.
               </p>
             )}
-            {chat ? (
+            {readError && active && (
+              <div className="notice" role="alert">
+                {readError}{" "}
+                <Button size="sm" onClick={() => openChat(active)}>
+                  Reload
+                </Button>
+              </div>
+            )}
+            {loading && !chat?.before ? (
+              <div className="feed p-6" role="status">
+                Loading conversation...
+              </div>
+            ) : chat?.turns.length ? (
               <>
                 <div
                   className="feed"
@@ -306,14 +418,24 @@ export default function ChatShell({
                   aria-label="Conversation"
                 >
                   <div className="column">
-                    {chat.turns.map((turn, i) => (
-                      <div key={chat.id + "-" + i}>
+                    {chat.before && (
+                      <Button
+                        className="mb-5"
+                        disabled={loading || busy}
+                        variant="outline"
+                        onClick={() => openChat(chat.id, chat.before)}
+                      >
+                        {loading ? "Loading..." : "Load earlier messages"}
+                      </Button>
+                    )}
+                    {chat.turns.map((turn) => (
+                      <div key={turn.requestId}>
                         <UserMessage question={turn.question} />
                         <AssistantMessage
                           turn={turn}
                           retryNow={
                             turn === last &&
-                            turn.limited &&
+                            turn.failed &&
                             turn.documentId === scope?.id &&
                             !draft &&
                             !empty &&
@@ -343,7 +465,7 @@ export default function ChatShell({
                       !empty && !docs.error && !docs.loading && !wait
                     }
                   >
-                    {docs.loading ? (
+                    {loading || readError ? null : docs.loading ? (
                       <p role="status">Loading documents&hellip;</p>
                     ) : empty ? (
                       <div className="rounded-2xl border bg-card p-6">

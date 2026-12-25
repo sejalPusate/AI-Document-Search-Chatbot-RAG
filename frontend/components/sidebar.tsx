@@ -1,6 +1,8 @@
-﻿import { useSyncExternalStore } from "react";
+﻿import { useSyncExternalStore, useRef, useState } from "react";
 import {
   Library,
+  Pencil,
+  Trash2,
   LogOut,
   CircleUserRound,
   MessageSquare,
@@ -13,10 +15,8 @@ import {
 import { Button } from "./ui/button";
 import { Mark } from "./brand";
 
-export interface HistoryItem {
-  id: number;
-  title: string;
-}
+import type { HistoryItem, useHistory } from "@/lib/conversations";
+import { request, errorMessage } from "@/lib/api";
 
 function subscribe(callback: () => void) {
   window.addEventListener("themechange", callback);
@@ -26,7 +26,8 @@ function subscribe(callback: () => void) {
 export function Sidebar({
   library,
   navigate,
-  items,
+  history,
+  onDeleted,
   email,
   logout,
   active,
@@ -35,13 +36,50 @@ export function Sidebar({
 }: {
   library: boolean;
   navigate: (library: boolean) => void;
-  items: HistoryItem[];
+  history: ReturnType<typeof useHistory>;
+  onDeleted: (id: string) => void;
   email: string;
   logout: () => void;
-  active: number | null;
-  select: (id: number | null) => void;
+  active: string | null;
+  select: (id: string | null) => void;
   close: () => void;
 }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const [target, setTarget] = useState<HistoryItem>();
+  const [title, setTitle] = useState("");
+  const [remove, setRemove] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  function edit(item: HistoryItem, deleting: boolean) {
+    setTarget(item);
+    setTitle(item.title);
+    setRemove(deleting);
+    setError("");
+    dialog.current?.showModal();
+  }
+  async function save() {
+    if (!target || saving || (!remove && !title.trim())) return;
+    setSaving(true);
+    try {
+      await request(
+        "conversations/" + target.id,
+        remove
+          ? { method: "DELETE" }
+          : {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ title: title.trim() }),
+            },
+      );
+      dialog.current?.close();
+      if (remove) onDeleted(target.id);
+      history.refresh();
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setSaving(false);
+    }
+  }
   const dark = useSyncExternalStore(
     subscribe,
     () => document.documentElement.dataset.theme === "dark",
@@ -99,21 +137,115 @@ export function Sidebar({
       </nav>
       <h2>Recent chats</h2>
       <div className="min-h-0 flex-1 overflow-y-auto">
-        {!items.length && (
+        {!history.loading && !history.error && !history.items.length && (
           <p className="empty-history">Your chats will appear here.</p>
         )}
-        {items.map((item) => (
-          <button
+        {history.items.map((item) => (
+          <div
             key={item.id}
-            className="history"
-            aria-current={item.id === active}
-            onClick={() => select(item.id)}
+            className="flex items-center rounded-lg hover:bg-muted"
           >
-            <MessageSquare size={15} className="shrink-0" />
-            <span className="truncate">{item.title}</span>
-          </button>
+            <button
+              className="history min-w-0 flex-1"
+              title={item.title}
+              aria-current={item.id === active}
+              onClick={() => select(item.id)}
+            >
+              <MessageSquare size={15} className="shrink-0" />
+              <span className="truncate">{item.title}</span>
+            </button>
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-label={"Rename " + item.title}
+              onClick={() => edit(item, false)}
+            >
+              <Pencil size={14} />
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              aria-label={"Delete chat " + item.title}
+              onClick={() => edit(item, true)}
+            >
+              <Trash2 size={14} />
+            </Button>
+          </div>
         ))}
+        {history.loading ? (
+          <p role="status" className="empty-history">
+            Loading chats...
+          </p>
+        ) : history.error ? (
+          <div role="alert" className="empty-history">
+            {history.error}
+            <Button size="sm" variant="ghost" onClick={() => history.refresh()}>
+              Retry
+            </Button>
+          </div>
+        ) : (
+          history.more && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => history.refresh(history.items.length)}
+            >
+              Load more chats
+            </Button>
+          )
+        )}
       </div>
+      <dialog
+        ref={dialog}
+        className="info"
+        aria-label={remove ? "Delete chat" : "Rename chat"}
+        onCancel={(e) => {
+          if (saving) e.preventDefault();
+        }}
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void save();
+          }}
+        >
+          <h2 className="font-semibold">
+            {remove ? "Delete this chat?" : "Rename chat"}
+          </h2>
+          {remove ? (
+            <p className="my-4 break-words text-sm">
+              All messages and saved citations in &ldquo;{target?.title}&rdquo;
+              will be permanently deleted.
+            </p>
+          ) : (
+            <input
+              aria-label="Chat title"
+              maxLength={120}
+              required
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              className="my-4 w-full rounded-lg border bg-background p-3"
+            />
+          )}
+          {error && <p role="alert">{error}</p>}
+          <div className="flex justify-end gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              disabled={saving}
+              onClick={() => dialog.current?.close()}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="submit"
+              disabled={saving || (!remove && !title.trim())}
+            >
+              {remove ? "Delete chat" : "Save"}
+            </Button>
+          </div>
+        </form>
+      </dialog>
       <div className="flex items-center gap-2 border-t px-1 pt-4 text-sm">
         <CircleUserRound size={20} className="shrink-0 text-muted-foreground" />
         <div className="min-w-0 flex-1">

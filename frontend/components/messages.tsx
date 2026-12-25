@@ -15,6 +15,7 @@ import { Mark } from "./brand";
 
 export interface Turn {
   question: string;
+  requestId: string;
   response?: AskResponse;
   failed?: string;
   limited?: boolean;

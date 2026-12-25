@@ -1,6 +1,7 @@
 """Pydantic schemas for API request/response bodies."""
 
 from typing import Literal
+from uuid import UUID
 
 from pydantic import BaseModel, Field
 
@@ -15,6 +16,8 @@ class AskRequest(BaseModel):
     """Request body for the /ask endpoint."""
 
     question: str = Field(..., min_length=1, description="User question")
+    conversation_id: UUID | None = None
+    request_id: UUID | None = None
     document_id: int | None = Field(default=None, strict=True, gt=0, le=2**63 - 1)
 
 
