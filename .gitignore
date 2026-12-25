@@ -51,3 +51,8 @@ tmp/
 backend/uploads/
 backend/data/
 backend/indexes/
+
+# Private evaluation inputs, generated documents and detailed traces
+/backend/evaluation/local/
+/backend/evaluation/*.json
+/backend/evaluation/*.pdf
