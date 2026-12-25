@@ -505,3 +505,39 @@ use relevant passages despite unrelated neighbors. Temperature defaults to zero.
 No policy answer is hardcoded and the live assertions are unchanged. Mocked prompt
 tests verify the request contract only; repeated live verification of this change
 requires separate approval. Zero temperature does not guarantee deterministic output.
+
+## Step 12 retrieval benchmark
+
+Use the backend development environment, Docker Desktop in Linux container mode
+and the local MiniLM snapshot in `data/models/all-MiniLM-L6-v2`. From `backend/`:
+
+```powershell
+docker pull pgvector/pgvector:pg16
+.\venv\Scripts\python.exe evaluation/run.py
+.\venv\Scripts\python.exe -m pytest -q tests/test_evaluation.py
+.\venv\Scripts\python.exe evaluation/run.py --regression
+```
+
+The benchmark requires a private `evaluation/local/dataset.json`. This directory
+is ignored by Git. Never force-add its contents. The [loader](evaluation/dataset.py)
+validates a JSON object with these fields:
+
+- `documents` maps PDF filenames to ordered lists of page text.
+- `warmup` is an unscored query.
+- `cases` holds objects with `category` (exact, semantic, multi or unsupported),
+  `question`, `answer` and `pages` (filename and 1-based page number pairs).
+  Unsupported cases have no evidence. Multi-document cases require distinct files.
+
+The runner writes numbered PDFs under `evaluation/local/pdfs/`, detailed results
+to `evaluation/local/latest.json` and an aggregate preview to `evaluation/local/latest.md`.
+The [published baseline](evaluation/benchmark.md) stays unchanged. Only promote
+reviewed aggregate metrics. The scoring tests and regression suite need no private
+dataset. Docker runs use a disposable loopback PostgreSQL container with TLS and
+a private test schema. The runner removes the container and volume on exit.
+
+The baseline used 16 two-page PDFs and 32 queries with local MiniLM and exact
+pgvector search. Recall averages the share of required pages in the first five
+hits. MRR averages reciprocal first relevant rank, with zero for misses. Complete
+requires all required pages. Unsupported cases count only toward nearest-rank
+latencies, measured across sequential searches after one warm-up. Timing includes
+embedding and database connection, excluding indexing and generation.
